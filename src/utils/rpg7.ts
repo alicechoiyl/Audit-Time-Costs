@@ -1,47 +1,246 @@
 import type {
+  ActingCapacity,
   AuditEngagement,
+  Department,
+  EngagementStatus,
+  ExecutorTier,
+  MilestoneStep,
   Rpg7ScaleResult,
   Rpg7Summary,
   Rpg7TierBreakdown,
 } from '../types/audit';
 
-export const DEFAULT_CHARGE_OUT_RATE = 45;
-export const DEFAULT_CLEARANCE_HOURS = 7.0;
-export const HOURS_PER_WORKING_DAY = 7.0;
+export const HOURS_PER_WORKING_DAY = 7.5;
 
-export const ROLE_CHARGE_RATES = {
-  AUDIT_PIC: 45,
-  SUPERVISOR: 55,
-  AUDIT_MANAGER: 65,
-  AUDIT_PARTNER: 75,
-} as const;
+export const ACTING_CAPACITY_RATES: Record<
+  ActingCapacity,
+  { rate: number; label: string; shortLabel: string }
+> = {
+  EXECUTOR_L1: {
+    rate: 50,
+    label: 'Executor Level 1 (RM 50 / hr)',
+    shortLabel: 'Executor L1',
+  },
+  EXECUTOR_L2: {
+    rate: 65,
+    label: 'Executor Level 2 (RM 65 / hr)',
+    shortLabel: 'Executor L2',
+  },
+  EXECUTOR_L3: {
+    rate: 80,
+    label: 'Executor Level 3 (RM 80 / hr)',
+    shortLabel: 'Executor L3',
+  },
+  REVIEWER: {
+    rate: 90,
+    label: 'Reviewer (RM 90 / hr)',
+    shortLabel: 'Reviewer',
+  },
+  PARTNER: {
+    rate: 100,
+    label: 'Partner (RM 100 / hr)',
+    shortLabel: 'Partner',
+  },
+};
 
-export function getChargeRateForRole(role: string | null | undefined): number {
-  switch (role) {
-    case 'AUDIT_PIC':
-      return 45;
-    case 'SUPERVISOR':
-      return 55;
-    case 'AUDIT_MANAGER':
+export const EXECUTOR_TIER_RATES: Record<ExecutorTier, { rate: number; label: string }> = {
+  L1: { rate: 50, label: 'Executor Level 1 (RM 50/hr)' },
+  L2: { rate: 65, label: 'Executor Level 2 (RM 65/hr)' },
+  L3: { rate: 80, label: 'Executor Level 3 (RM 80/hr)' },
+};
+
+export function getExecutorRateForTier(tier: ExecutorTier | undefined | null): number {
+  if (tier === 'L2') return 65;
+  if (tier === 'L3') return 80;
+  return 50;
+}
+
+export function getExecutorCapacityForTier(tier: ExecutorTier | undefined | null): ActingCapacity {
+  if (tier === 'L2') return 'EXECUTOR_L2';
+  if (tier === 'L3') return 'EXECUTOR_L3';
+  return 'EXECUTOR_L1';
+}
+
+export function getChargeRateForCapacity(capacity: ActingCapacity | string | null | undefined): number {
+  switch (capacity) {
+    case 'EXECUTOR_L1':
+      return 50;
+    case 'EXECUTOR_L2':
       return 65;
-    case 'AUDIT_PARTNER':
-      return 75;
+    case 'EXECUTOR_L3':
+      return 80;
+    case 'REVIEWER':
+      return 90;
+    case 'PARTNER':
+      return 100;
     default:
-      return 45;
+      return 50;
+  }
+}
+
+export function getCapacityShortLabel(capacity: ActingCapacity | string | null | undefined): string {
+  switch (capacity) {
+    case 'EXECUTOR_L1':
+      return 'Executor L1';
+    case 'EXECUTOR_L2':
+      return 'Executor L2';
+    case 'EXECUTOR_L3':
+      return 'Executor L3';
+    case 'REVIEWER':
+      return 'Reviewer';
+    case 'PARTNER':
+      return 'Partner';
+    default:
+      return 'Executor L1';
   }
 }
 
 /**
+ * Determine Active Engagement Fee pool for allowable fieldwork hour calculation:
+ * Uses Decided CY Fee (if set), or Fixed Quoted Fee (if fixed quote issued),
+ * otherwise Prior Year Audit Fee (+ Prior Year Tax Fee if handled by firm).
+ */
+export function computeActiveEngagementFee(eng: {
+  prior_fees: AuditEngagement['prior_fees'];
+  quotation: AuditEngagement['quotation'];
+  approvals?: Partial<AuditEngagement['approvals']>;
+}): number {
+  if (eng.approvals?.decided_cy_audit_fee && eng.approvals.decided_cy_audit_fee > 0) {
+    const taxPool =
+      eng.prior_fees.tax_handled_by_firm && !eng.prior_fees.tax_agent_external
+        ? Math.max(0, eng.prior_fees.py_tax_fee || 0)
+        : 0;
+    return eng.approvals.decided_cy_audit_fee + taxPool;
+  }
+
+  if (
+    eng.quotation.quotation_issued &&
+    eng.quotation.quotation_type === 'FIXED' &&
+    eng.quotation.fixed_audit_fee > 0
+  ) {
+    const taxQuote = eng.quotation.tax_included ? Math.max(0, eng.quotation.fixed_tax_fee || 0) : 0;
+    return eng.quotation.fixed_audit_fee + taxQuote;
+  }
+
+  const pyAudit = eng.prior_fees.newly_incorporated
+    ? 0
+    : Math.max(0, eng.prior_fees.py_audit_fee || 0);
+  const pyTax =
+    eng.prior_fees.tax_handled_by_firm && !eng.prior_fees.tax_agent_external
+      ? Math.max(0, eng.prior_fees.py_tax_fee || 0)
+      : 0;
+
+  return pyAudit + pyTax;
+}
+
+/**
+ * Fieldwork Hour Engine:
+ * Total Allowable Fieldwork Hours (C) = (Active Engagement Fee * 70%) / Executor Rate
+ * Clear Review Reserve = 10% * C
+ * Plannable Section Cap = 90% * C
+ */
+export function calculateHourBudgetBreakdown(
+  activeFee: number,
+  executorRate: number
+): {
+  totalAllowableHours: number;
+  clearReviewReserveHours: number;
+  plannableSectionCapHours: number;
+} {
+  const safeFee = Math.max(0, Number.isFinite(activeFee) ? activeFee : 0);
+  const safeRate = Math.max(1, Number.isFinite(executorRate) ? executorRate : 50);
+
+  const totalAllowableHours = Math.round(((safeFee * 0.7) / safeRate) * 10) / 10;
+  const clearReviewReserveHours = Math.round(totalAllowableHours * 0.1 * 10) / 10;
+  const plannableSectionCapHours =
+    Math.round((totalAllowableHours - clearReviewReserveHours) * 10) / 10;
+
+  return {
+    totalAllowableHours,
+    clearReviewReserveHours,
+    plannableSectionCapHours,
+  };
+}
+
+/**
+ * Next working day helper (excludes Saturday & Sunday)
+ */
+export function getNextWorkingDay(isoDate: string): string {
+  if (!isoDate) return '';
+  const parts = isoDate.split('-').map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return '';
+  const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+  if (Number.isNaN(d.getTime())) return '';
+
+  d.setUTCDate(d.getUTCDate() + 1);
+  while (d.getUTCDay() === 0 || d.getUTCDay() === 6) {
+    d.setUTCDate(d.getUTCDate() + 1);
+  }
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Sequential Next-Working-Day Auto-Milestone Planner:
+ * 1. 1st Review Date = Next working day after Target Completion Date
+ * 2. Clear 1st Review Date = Next working day after 1st Review Date
+ * 3. 2nd Review Date = Next working day after Clear 1st Review Date
+ * 4. Clear 2nd Review Date = Next working day after 2nd Review Date
+ * 5. Send Out Draft Date = Next working day after Clear 2nd Review Date
+ */
+export function computeAutoMilestones(
+  targetCompletionDate: string,
+  existingItems?: MilestoneStep[]
+): {
+  milestones: AuditEngagement['schedule']['milestones'];
+  milestone_items: MilestoneStep[];
+} {
+  const firstReview = getNextWorkingDay(targetCompletionDate);
+  const clearFirst = getNextWorkingDay(firstReview);
+  const secondReview = getNextWorkingDay(clearFirst);
+  const clearSecond = getNextWorkingDay(secondReview);
+  const sendOutDraft = getNextWorkingDay(clearSecond);
+
+  const lookup = (key: MilestoneStep['key']) =>
+    existingItems?.find((m) => m.key === key);
+
+  const definitions: { key: MilestoneStep['key']; label: string; expected: string }[] = [
+    { key: 'FIRST_REVIEW', label: '1st Review Date', expected: firstReview },
+    { key: 'CLEAR_FIRST_REVIEW', label: 'Clear 1st Review Date', expected: clearFirst },
+    { key: 'SECOND_REVIEW', label: '2nd Review Date', expected: secondReview },
+    { key: 'CLEAR_SECOND_REVIEW', label: 'Clear 2nd Review Date', expected: clearSecond },
+    { key: 'SEND_OUT_DRAFT', label: 'Send Out Draft Date', expected: sendOutDraft },
+  ];
+
+  const milestone_items: MilestoneStep[] = definitions.map((def) => {
+    const prev = lookup(def.key);
+    return {
+      key: def.key,
+      label: def.label,
+      expected_date: def.expected,
+      first_extension_date: prev?.first_extension_date || '',
+      first_extension_reason: prev?.first_extension_reason || '',
+      first_extension_approved_by: prev?.first_extension_approved_by || '',
+      second_extension_date: prev?.second_extension_date || '',
+      second_extension_reason: prev?.second_extension_reason || '',
+      second_extension_approved_by: prev?.second_extension_approved_by || '',
+      actual_date: prev?.actual_date || '',
+    };
+  });
+
+  return {
+    milestones: {
+      first_review_date: firstReview,
+      clear_first_review_date: clearFirst,
+      second_review_date: secondReview,
+      clear_second_review_date: clearSecond,
+      send_out_draft_date: sendOutDraft,
+    },
+    milestone_items,
+  };
+}
+
+/**
  * MIA RPG 7 (Revised) — Gross Revenue & Total Assets (Excl. Intangibles) Progressive Scale
- * Reconciled exactly to Excel guideline:
- * - First RM 100,000 @ 1.000% (RM 1,000.00)
- * - Next RM 150,000 (100k - 250k) @ 0.438% (RM 657.00)
- * - Next RM 250,000 (250k - 500k) @ 0.313% (RM 782.50)
- * - Next RM 500,000 (500k - 1.0M) @ 0.188% (RM 940.00)
- * - Next RM 1,500,000 (1.0M - 2.5M) @ 0.125% (RM 1,875.00)
- * - Next RM 2,500,000 (2.5M - 5.0M) @ 0.100% (RM 2,500.00)
- * - Next RM 5,000,000 (5.0M - 10.0M) @ 0.094% (RM 4,700.00; Cumulative RM 12,454.50)
- * - Above RM 10,000,000: Negotiable (Minimum RM 20,000 per assignment)
  */
 export function calculateRevenueOrAssetsRpg7(
   amount: number,
@@ -74,7 +273,7 @@ export function calculateRevenueOrAssetsRpg7(
     { label: 'RM 250,001 – RM 500,000', cap: 250_000, rate: 0.00313 },
     { label: 'RM 500,001 – RM 1,000,000', cap: 500_000, rate: 0.00188 },
     { label: 'RM 1,000,001 – RM 2,500,000', cap: 1_500_000, rate: 0.00125 },
-    { label: 'RM 2,500,001 – RM 5,000,000', cap: 2_500_000, rate: 0.0010 },
+    { label: 'RM 2,500,001 – RM 5,000,000', cap: 2_500_000, rate: 0.001 },
     { label: 'RM 5,000,001 – RM 10,000,000', cap: 5_000_000, rate: 0.00094 },
   ];
 
@@ -108,12 +307,6 @@ export function calculateRevenueOrAssetsRpg7(
 
 /**
  * MIA RPG 7 (Revised) — Total Operating Expenses Progressive Scale
- * Reconciled exactly to Excel guideline:
- * - First RM 50,000 @ 2.500% (RM 1,250.00)
- * - Next RM 150,000 (50k - 200k) @ 1.250% (RM 1,875.00)
- * - Next RM 800,000 (200k - 1.0M) @ 0.625% (RM 5,000.00)
- * - Next RM 1,000,000 (1.0M - 2.0M) @ 0.250% (RM 2,500.00)
- * - Above RM 2,000,000 @ 0.125%
  */
 export function calculateOpExRpg7(amount: number): Rpg7ScaleResult {
   const safeAmount = Math.max(0, Number.isFinite(amount) ? amount : 0);
@@ -185,34 +378,6 @@ export function calculateRpg7Summary(
   };
 }
 
-/**
- * Allowed Hours Formula: (Fee Pool * 70%) / Charge-Out Rate (RM 45/hr)
- */
-export function calculateAllowedHours(
-  pyAuditFee: number,
-  pyTaxFee = 0,
-  includeTaxInPool = false,
-  chargeOutRate = DEFAULT_CHARGE_OUT_RATE
-): number {
-  const baseAudit = Math.max(0, Number.isFinite(pyAuditFee) ? pyAuditFee : 0);
-  const tax = includeTaxInPool ? Math.max(0, Number.isFinite(pyTaxFee) ? pyTaxFee : 0) : 0;
-  const pool = baseAudit + tax;
-
-  if (pool <= 0 || chargeOutRate <= 0) {
-    return 0;
-  }
-  const raw = (pool * 0.7) / chargeOutRate;
-  return Math.round(raw * 10) / 10;
-}
-
-export function calculateRecommendedDays(
-  allowedHours: number,
-  clearanceHours = DEFAULT_CLEARANCE_HOURS
-): number {
-  const netFieldwork = Math.max(0, allowedHours - clearanceHours);
-  return Math.round((netFieldwork / HOURS_PER_WORKING_DAY) * 10) / 10;
-}
-
 export function calculateWorkingDaysBetween(startDate: string, endDate: string): number {
   if (!startDate || !endDate) return 0;
   const start = new Date(startDate);
@@ -281,15 +446,30 @@ export function getRangePositionLabel(
   return 'Within Range';
 }
 
-export function getStatusLabel(status: AuditEngagement['status']): string {
+export function getStatusLabel(status: EngagementStatus): string {
   switch (status) {
     case 'DRAFT':
       return 'Draft';
-    case 'PENDING_MANAGER':
-      return 'Pending Manager';
-    case 'PENDING_PARTNER':
-      return 'Pending Partner';
-    case 'APPROVED_ACTIVE':
-      return 'Approved & Active';
+    case 'PENDING_LEVEL_1':
+      return 'Pending Level 1 Approval';
+    case 'RETURNED_BY_LEVEL_1':
+      return 'Returned by Level 1';
+    case 'PENDING_LEVEL_2':
+      return 'Pending Level 2 Approval';
+    case 'RETURNED_BY_LEVEL_2':
+      return 'Returned by Level 2';
+    case 'APPROVED_COMPLETED':
+      return 'Approved (Completed)';
+  }
+}
+
+export function getDepartmentLabel(dept: Department): string {
+  switch (dept) {
+    case 'AUDIT':
+      return 'Audit';
+    case 'ACCOUNTS':
+      return 'Accounts';
+    case 'FINANCE':
+      return 'Finance';
   }
 }

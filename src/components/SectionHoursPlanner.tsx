@@ -1,294 +1,294 @@
 import React, { useState } from 'react';
-import { AlertCircle, CheckCircle2, RotateCcw } from 'lucide-react';
-import type { AuditSection, SectionCategory } from '../types/audit';
-import { formatRM, getChargeRateForRole } from '../utils/rpg7';
+import { AlertTriangle, CheckCircle2, Lock, Sparkles } from 'lucide-react';
+import type { ActingCapacity, AuditEngagement, AuditSection, SectionCategory } from '../types/audit';
+import {
+  ACTING_CAPACITY_RATES,
+  formatRM,
+  getChargeRateForCapacity,
+} from '../utils/rpg7';
 
 interface SectionHoursPlannerProps {
-  sections: AuditSection[];
-  allowedHoursCap: number;
-  chargeOutRate: number;
-  clearanceHours: number;
-  isEditable: boolean;
-  onChangeSections: (updatedSections: AuditSection[]) => void;
-  onChangeSectionRole: (sectionCode: string, role: AuditSection['assigned_role']) => void;
+  engagement: AuditEngagement;
+  readOnly: boolean;
+  onChangeSections: (sections: AuditSection[], totalPlanned: number) => void;
 }
 
-const CATEGORY_ORDER: SectionCategory[] = [
+const CATEGORIES: SectionCategory[] = [
   'Planning & Review',
   'Assets',
   'Liabilities',
   'Equity',
   'Income Statement',
+  'Accounts & Finance',
 ];
 
 export const SectionHoursPlanner: React.FC<SectionHoursPlannerProps> = ({
-  sections,
-  allowedHoursCap,
-  chargeOutRate,
-  clearanceHours,
-  isEditable,
+  engagement,
+  readOnly,
   onChangeSections,
-  onChangeSectionRole,
 }) => {
-  const [clampNotice, setClampNotice] = useState<string>('');
+  const [activeCategory, setActiveCategory] = useState<SectionCategory | 'ALL'>('ALL');
+
+  const tb = engagement.time_budget;
+  const sections = tb.sections || [];
+  const totalAllowableC = tb.total_allowable_hours;
+  const reserve10 = tb.clear_review_reserve_hours;
+  const plannableCap90 = tb.allowed_hours_cap;
 
   const totalPlanned =
     Math.round(sections.reduce((acc, s) => acc + s.planned_hours, 0) * 10) / 10;
-  const remaining = Math.round((allowedHoursCap - totalPlanned) * 10) / 10;
-  const isOverCap = totalPlanned > allowedHoursCap;
-  const utilizationPct =
-    allowedHoursCap > 0 ? Math.min(100, (totalPlanned / allowedHoursCap) * 100) : 0;
-  
-  // Role-weighted budgeted time cost across all 26 sections
-  const budgetedTimeCost = Math.round(
-    sections.reduce((sum, s) => sum + s.planned_hours * getChargeRateForRole(s.assigned_role), 0)
+  const remainingCap = Math.round((plannableCap90 - totalPlanned) * 10) / 10;
+  const isOverCap = plannableCap90 > 0 ? totalPlanned > plannableCap90 : totalPlanned > 0;
+
+  const progressPct =
+    plannableCap90 > 0 ? Math.min(100, Math.round((totalPlanned / plannableCap90) * 100)) : 0;
+
+  const totalWeightedCost = Math.round(
+    sections.reduce(
+      (acc, s) => acc + s.planned_hours * getChargeRateForCapacity(s.assigned_role),
+      0
+    )
   );
-  const netFieldworkCap = Math.max(0, Math.round((allowedHoursCap - clearanceHours) * 10) / 10);
 
-  const handleHourInput = (sectionCode: string, rawVal: string) => {
-    setClampNotice('');
-    const parsed = rawVal === '' ? 0 : Number(rawVal);
-    if (!Number.isFinite(parsed) || parsed < 0) return;
+  const displayedSections =
+    activeCategory === 'ALL'
+      ? sections
+      : sections.filter((s) => s.category === activeCategory);
 
-    const roundedInput = Math.round(parsed * 10) / 10;
-    const otherTotal =
-      Math.round(
-        sections
-          .filter((s) => s.section_code !== sectionCode)
-          .reduce((acc, s) => acc + s.planned_hours, 0) * 10
-      ) / 10;
+  const visibleCategories = CATEGORIES.filter((cat) =>
+    sections.some((s) => s.category === cat)
+  );
 
-    const maxForThisSection = Math.max(
-      0,
-      Math.round((allowedHoursCap - otherTotal) * 10) / 10
-    );
-
-    let finalHours = roundedInput;
-    if (allowedHoursCap > 0 && roundedInput > maxForThisSection) {
-      finalHours = maxForThisSection;
-      setClampNotice(
-        `Hard cap enforced: ${sectionCode} clamped to ${maxForThisSection.toFixed(
-          1
-        )} hrs so total stays within ${allowedHoursCap.toFixed(1)} Allowed Hours.`
-      );
-    }
-
-    const updated = sections.map((s) =>
-      s.section_code === sectionCode ? { ...s, planned_hours: finalHours } : s
-    );
-    onChangeSections(updated);
+  const handleUpdateRow = (
+    code: string,
+    patch: Partial<Pick<AuditSection, 'planned_hours' | 'assigned_role'>>
+  ) => {
+    const next = sections.map((sec) => {
+      if (sec.section_code !== code) return sec;
+      return {
+        ...sec,
+        ...patch,
+        planned_hours:
+          patch.planned_hours !== undefined
+            ? Math.max(0, Math.round(patch.planned_hours * 10) / 10)
+            : sec.planned_hours,
+      };
+    });
+    const nextTotal = Math.round(next.reduce((acc, s) => acc + s.planned_hours, 0) * 10) / 10;
+    onChangeSections(next, nextTotal);
   };
 
-  const handleAutoScaleToFit = () => {
-    if (allowedHoursCap <= 0 || totalPlanned <= 0) return;
-    const ratio = allowedHoursCap / totalPlanned;
-    let running = 0;
-    const scaled = sections.map((s, idx) => {
-      if (idx === sections.length - 1) {
-        const last = Math.max(0, Math.round((allowedHoursCap - running) * 10) / 10);
-        return { ...s, planned_hours: last };
-      }
-      const val = Math.floor(s.planned_hours * ratio * 10) / 10;
-      running = Math.round((running + val) * 10) / 10;
-      return { ...s, planned_hours: val };
-    });
-    setClampNotice('');
-    onChangeSections(scaled);
+  const handleAutoScaleToCap = () => {
+    if (plannableCap90 <= 0) return;
+    if (totalPlanned <= 0) {
+      // Distribute evenly across available sections up to 85% of cap
+      const target = Math.floor(plannableCap90 * 0.85 * 10) / 10;
+      const perSec = Math.round((target / Math.max(1, sections.length)) * 10) / 10;
+      const next = sections.map((s) => ({ ...s, planned_hours: perSec }));
+      const sum = Math.round(next.reduce((acc, s) => acc + s.planned_hours, 0) * 10) / 10;
+      onChangeSections(next, sum);
+      return;
+    }
+
+    const ratio = (plannableCap90 * 0.98) / totalPlanned;
+    const next = sections.map((s) => ({
+      ...s,
+      planned_hours: Math.round(s.planned_hours * ratio * 10) / 10,
+    }));
+    const sum = Math.round(next.reduce((acc, s) => acc + s.planned_hours, 0) * 10) / 10;
+    onChangeSections(next, sum);
   };
 
   return (
-    <section className="rounded-lg border border-slate-200 bg-white">
-      {/* Sticky Real-Time Hours Cap Meter */}
-      <div className="sticky top-0 z-20 rounded-t-lg border-b border-slate-200 bg-white/95 px-6 py-4 backdrop-blur-xs">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h3 className="text-base font-semibold text-slate-900">
-              26-Section Audit Fieldwork Hour Allocation
-            </h3>
-            <p className="text-xs text-slate-500">
-              Formula: PY Audit Fee × 70% ÷ RM {chargeOutRate}/hr ={' '}
-              <span className="font-mono font-medium text-slate-700 tabular-nums">
-                {allowedHoursCap.toFixed(1)} hrs
-              </span>{' '}
-              ({clearanceHours.toFixed(1)} hrs clearance + {netFieldworkCap.toFixed(1)} hrs net fieldwork)
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-6">
-            <div className="text-right">
-              <p className="text-xs text-slate-500">Allowed Cap</p>
-              <p className="font-mono text-sm font-semibold text-slate-900 tabular-nums">
-                {allowedHoursCap.toFixed(1)} hrs
-              </p>
-            </div>
-            <div className="text-right">
-              <p className="text-xs text-slate-500">Allocated</p>
-              <p
-                className={`font-mono text-sm font-semibold tabular-nums ${
-                  isOverCap ? 'text-red-700' : 'text-[#1E3A5F]'
-                }`}
-              >
-                {totalPlanned.toFixed(1)} hrs
-              </p>
-            </div>
-            <div className="text-right">
-              <p className="text-xs text-slate-500">Remaining</p>
-              <p
-                className={`font-mono text-sm font-semibold tabular-nums ${
-                  remaining < 0
-                    ? 'text-red-700'
-                    : remaining === 0
-                    ? 'text-emerald-700'
-                    : 'text-slate-700'
-                }`}
-              >
-                {remaining.toFixed(1)} hrs
-              </p>
-            </div>
-            <div className="text-right">
-              <p className="text-xs text-slate-500">Role-Weighted Cost</p>
-              <p className="font-mono text-sm font-semibold text-slate-900 tabular-nums">
-                {formatRM(budgetedTimeCost)}
-              </p>
-            </div>
-          </div>
+    <div className="space-y-4">
+      {/* Formula & 90% / 10% Reserve Breakdown */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 rounded-md border border-[#EFE8DD] bg-[#EFE8DD]/40 p-3.5 text-xs">
+        <div>
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-[#303841]/60">
+            Active Fee Pool · 70%
+          </p>
+          <p className="mt-0.5 font-mono font-bold text-[#303841] tabular-nums">
+            {formatRM(tb.active_engagement_fee)} → {formatRM(Math.round(tb.active_engagement_fee * 0.7))}
+          </p>
+          <p className="text-[10px] text-[#303841]/60">÷ RM {tb.charge_out_rate}/hr Executor Rate</p>
         </div>
 
-        {/* Progress Bar */}
-        <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-100">
-          <div
-            className={`h-full transition-all duration-150 ${
-              isOverCap
-                ? 'bg-red-600'
-                : utilizationPct >= 95
-                ? 'bg-emerald-600'
-                : 'bg-[#1E3A5F]'
+        <div>
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-[#303841]/60">
+            Total Allowable (C)
+          </p>
+          <p className="mt-0.5 font-mono text-sm font-bold text-[#303841] tabular-nums">
+            {totalAllowableC.toFixed(1)} hrs
+          </p>
+          <p className="text-[10px] text-[#303841]/60">100% Engagement Fieldwork Pool</p>
+        </div>
+
+        <div>
+          <p className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-[#303841]/60">
+            <Lock className="h-3 w-3 text-[#76ABAE]" />
+            Clear Review Reserve (10%)
+          </p>
+          <p className="mt-0.5 font-mono text-sm font-bold text-[#76ABAE] tabular-nums">
+            {reserve10.toFixed(1)} hrs
+          </p>
+          <p className="text-[10px] text-[#303841]/60">Locked Mandatory Buffer</p>
+        </div>
+
+        <div>
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-[#303841]/60">
+            Plannable Section Cap (90%)
+          </p>
+          <p
+            className={`mt-0.5 font-mono text-sm font-bold tabular-nums ${
+              isOverCap ? 'text-[#FF5722]' : 'text-[#303841]'
             }`}
-            style={{ width: `${utilizationPct}%` }}
-          />
+          >
+            {totalPlanned.toFixed(1)} / {plannableCap90.toFixed(1)} hrs
+          </p>
+          <p className="text-[10px] font-mono text-[#303841]/70 tabular-nums">
+            Cost Est: {formatRM(totalWeightedCost)}
+          </p>
         </div>
+      </div>
 
-        {/* Hard-Cap Status / Clamp Message */}
-        {isOverCap ? (
-          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-red-700">
-            <span className="flex items-center gap-1.5 font-medium">
-              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-              Total planned hours ({totalPlanned.toFixed(1)} hrs) exceed Allowed Hours Cap ({allowedHoursCap.toFixed(1)} hrs). Submission is blocked until reduced.
-            </span>
-            {isEditable && (
-              <button
-                type="button"
-                onClick={handleAutoScaleToFit}
-                className="inline-flex items-center gap-1 font-semibold text-red-800 underline hover:text-red-950 whitespace-nowrap"
-              >
-                <RotateCcw className="h-3 w-3" />
-                Auto-scale sections to fit cap
-              </button>
+      {/* Live Progress Bar */}
+      <div className="space-y-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2">
+            {isOverCap ? (
+              <span className="inline-flex items-center gap-1 font-semibold text-[#FF5722]">
+                <AlertTriangle className="h-3.5 w-3.5" />
+                Exceeds 90% Plannable Cap by {Math.abs(remainingCap).toFixed(1)} hrs (Submit Blocked)
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 font-semibold text-[#76ABAE]">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                Within 90% Budget Cap · {remainingCap.toFixed(1)} hrs unallocated
+              </span>
             )}
           </div>
-        ) : clampNotice ? (
-          <p className="mt-2.5 flex items-center gap-1.5 text-xs font-medium text-amber-700">
-            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-            {clampNotice}
-          </p>
-        ) : (
-          <p className="mt-2 text-xs text-slate-500 flex items-center gap-1.5">
-            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
-            Within hard hour cap ({utilizationPct.toFixed(1)}% allocated across 26 audit sections).
-          </p>
-        )}
+          {!readOnly && plannableCap90 > 0 && (
+            <button
+              type="button"
+              onClick={handleAutoScaleToCap}
+              className="inline-flex items-center gap-1 rounded border border-[#303841]/25 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#303841] hover:bg-[#EFE8DD]/50 whitespace-nowrap"
+            >
+              <Sparkles className="h-3 w-3 text-[#76ABAE]" />
+              {totalPlanned > 0 ? 'Auto-Scale to Fit 90% Cap' : 'Auto-Allocate Sections'}
+            </button>
+          )}
+        </div>
+
+        <div className="h-2.5 w-full overflow-hidden rounded-full bg-[#EFE8DD]">
+          <div
+            className={`h-full transition-all duration-200 ${
+              isOverCap ? 'bg-[#FF5722]' : 'bg-[#76ABAE]'
+            }`}
+            style={{ width: `${Math.min(100, isOverCap ? 100 : progressPct)}%` }}
+          />
+        </div>
       </div>
 
-      {/* Grouped 26-Section Grid */}
-      <div className="divide-y divide-slate-200">
-        {CATEGORY_ORDER.map((category) => {
-          const catSections = sections.filter((s) => s.category === category);
-          const catTotalHours =
-            Math.round(catSections.reduce((acc, s) => acc + s.planned_hours, 0) * 10) / 10;
-          const catTotalCost = Math.round(
-            catSections.reduce((acc, s) => acc + s.planned_hours * getChargeRateForRole(s.assigned_role), 0)
-          );
+      {/* Category Filter Tabs */}
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-[#EFE8DD] pb-2">
+        <button
+          type="button"
+          onClick={() => setActiveCategory('ALL')}
+          className={`rounded px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
+            activeCategory === 'ALL'
+              ? 'bg-[#303841] text-white'
+              : 'bg-[#EFE8DD]/50 text-[#303841] hover:bg-[#EFE8DD]'
+          }`}
+        >
+          All Sections ({sections.length})
+        </button>
+        {visibleCategories.map((cat) => (
+          <button
+            key={cat}
+            type="button"
+            onClick={() => setActiveCategory(cat)}
+            className={`rounded px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
+              activeCategory === cat
+                ? 'bg-[#303841] text-white'
+                : 'bg-[#EFE8DD]/50 text-[#303841] hover:bg-[#EFE8DD]'
+            }`}
+          >
+            {cat}
+          </button>
+        ))}
+      </div>
 
-          return (
-            <div key={category} className="px-6 py-4">
-              <div className="mb-3 flex items-center justify-between">
-                <h4 className="text-xs font-semibold text-slate-800">
-                  {category}{' '}
-                  <span className="font-normal text-slate-500">
-                    ({catSections.length} sections)
-                  </span>
-                </h4>
-                <span className="font-mono text-xs font-semibold text-slate-700 tabular-nums">
-                  Subtotal: {catTotalHours.toFixed(1)} hrs · {formatRM(catTotalCost)}
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 gap-x-6 gap-y-2.5 md:grid-cols-2">
-                {catSections.map((sec) => {
-                  const secCost = Math.round(sec.planned_hours * getChargeRateForRole(sec.assigned_role));
-
-                  return (
-                    <div
-                      key={sec.section_code}
-                      className="flex items-center justify-between gap-3 rounded border border-slate-100 bg-slate-50/50 p-2"
+      {/* Section Hours Grid */}
+      <div className="overflow-hidden rounded-md border border-[#EFE8DD]">
+        <table className="w-full text-xs">
+          <thead>
+            <tr className="bg-[#303841] text-white">
+              <th className="px-3 py-2 text-left font-semibold">Code</th>
+              <th className="px-3 py-2 text-left font-semibold">Section / Work Area</th>
+              <th className="px-3 py-2 text-left font-semibold">Assigned Capacity</th>
+              <th className="px-3 py-2 text-right font-semibold">Rate</th>
+              <th className="px-3 py-2 text-right font-semibold">Planned Hrs</th>
+              <th className="px-3 py-2 text-right font-semibold">Cost (RM)</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-[#EFE8DD]">
+            {displayedSections.map((sec) => {
+              const rate = getChargeRateForCapacity(sec.assigned_role);
+              const cost = Math.round(sec.planned_hours * rate);
+              return (
+                <tr key={sec.section_code} className="even:bg-[#EFE8DD]/20">
+                  <td className="px-3 py-2 font-mono font-semibold text-[#303841]">
+                    {sec.section_code}
+                  </td>
+                  <td className="px-3 py-2">
+                    <p className="font-medium text-[#303841]">{sec.section_name}</p>
+                    <p className="text-[10px] text-[#303841]/55">{sec.category}</p>
+                  </td>
+                  <td className="px-3 py-2">
+                    <select
+                      disabled={readOnly}
+                      value={sec.assigned_role}
+                      onChange={(e) =>
+                        handleUpdateRow(sec.section_code, {
+                          assigned_role: e.target.value as ActingCapacity,
+                        })
+                      }
+                      className="rounded border border-[#303841]/20 bg-white px-2 py-1 text-xs text-[#303841] disabled:bg-[#EFE8DD]/30"
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-mono text-[11px] font-semibold text-slate-500">
-                            {sec.section_code}
-                          </span>
-                          <span className="text-xs font-medium text-slate-800 truncate">{sec.section_name}</span>
-                        </div>
-                        <p className="mt-0.5 text-[10px] text-slate-400">
-                          Cost: <span className="font-mono">{formatRM(secCost)}</span>
-                        </p>
-                      </div>
-                      
-                      <div className="flex items-center gap-2 shrink-0">
-                        {/* Role selector dropdown */}
-                        <select
-                          disabled={!isEditable}
-                          value={sec.assigned_role || 'AUDIT_PIC'}
-                          onChange={(e) =>
-                            onChangeSectionRole(
-                              sec.section_code,
-                              e.target.value as AuditSection['assigned_role']
-                            )
-                          }
-                          aria-label={`${sec.section_name} assigned role`}
-                          className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 disabled:bg-slate-50 focus:border-[#1E3A5F] focus:outline-none"
-                        >
-                          <option value="AUDIT_PIC">PIC (RM 45)</option>
-                          <option value="SUPERVISOR">Supervisor (RM 55)</option>
-                          <option value="AUDIT_MANAGER">Manager (RM 65)</option>
-                          <option value="AUDIT_PARTNER">Partner (RM 75)</option>
-                        </select>
-
-                        {isEditable ? (
-                          <input
-                            type="number"
-                            min={0}
-                            step={0.5}
-                            value={sec.planned_hours}
-                            onChange={(e) => handleHourInput(sec.section_code, e.target.value)}
-                            aria-label={`${sec.section_name} planned hours`}
-                            className="w-16 rounded border border-slate-300 bg-white px-2 py-1 text-right font-mono text-xs text-slate-900 tabular-nums focus:border-[#1E3A5F] focus:outline-none focus:ring-1 focus:ring-[#1E3A5F]"
-                          />
-                        ) : (
-                          <span className="w-12 text-right font-mono text-xs font-medium text-slate-900 tabular-nums">
-                            {sec.planned_hours.toFixed(1)}
-                          </span>
-                        )}
-                        <span className="text-[11px] text-slate-400">hrs</span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          );
-        })}
+                      {(Object.keys(ACTING_CAPACITY_RATES) as ActingCapacity[]).map((cap) => (
+                        <option key={cap} value={cap}>
+                          {ACTING_CAPACITY_RATES[cap].shortLabel} (RM {ACTING_CAPACITY_RATES[cap].rate})
+                        </option>
+                      ))}
+                    </select>
+                  </td>
+                  <td className="px-3 py-2 text-right font-mono text-[#303841]/70 tabular-nums">
+                    RM {rate}
+                  </td>
+                  <td className="px-3 py-2 text-right">
+                    <input
+                      type="number"
+                      min={0}
+                      step={0.5}
+                      disabled={readOnly}
+                      value={sec.planned_hours}
+                      onChange={(e) =>
+                        handleUpdateRow(sec.section_code, {
+                          planned_hours: Number(e.target.value) || 0,
+                        })
+                      }
+                      className="w-20 rounded border border-[#303841]/25 bg-white px-2 py-1 text-right font-mono text-xs tabular-nums text-[#303841] focus:border-[#76ABAE] focus:outline-none disabled:bg-[#EFE8DD]/30"
+                    />
+                  </td>
+                  <td className="px-3 py-2 text-right font-mono font-semibold text-[#303841] tabular-nums">
+                    {formatRM(cost)}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
       </div>
-    </section>
+    </div>
   );
 };

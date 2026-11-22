@@ -3,15 +3,33 @@
 @theme {
   --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --color-cream: #EFE8DD;
+  --color-teal: #76ABAE;
+  --color-charcoal: #303841;
+  --color-coral: #FF5722;
 }
 
 @layer base {
+  :root {
+    --surface-canvas: #EFE8DD;
+    --surface-card: #FFFFFF;
+    --surface-subtle: #F7F3EC;
+    --brand-charcoal: #303841;
+    --brand-teal: #76ABAE;
+    --brand-coral: #FF5722;
+  }
+
   html {
     font-family: var(--font-sans);
-    background-color: #f8fafc;
-    color: #0f172a;
+    background-color: #EFE8DD;
+    color: #303841;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    background-color: #EFE8DD;
+    color: #303841;
   }
 
   .tabular-nums {

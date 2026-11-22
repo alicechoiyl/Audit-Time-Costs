@@ -1,7 +1,8 @@
-import type { EngagementDocument } from '../types/audit';
+import type { AiVerificationResult, EngagementDocument } from '../types/audit';
 
 export interface ExtractedFinancials {
   client_name: string;
+  registration_no?: string;
   fye_date: string;
   py_revenue: number;
   cy_revenue: number;
@@ -9,13 +10,18 @@ export interface ExtractedFinancials {
   cy_assets: number;
   py_expenses: number;
   cy_expenses: number;
+  py_audit_fee?: number;
+  py_tax_fee?: number;
   quotation_ref?: string;
   quotation_date?: string;
   quoted_audit_fee?: number;
+  quoted_tax_fee?: number;
   extraction_notes: string;
 }
 
-export async function extractFinancialsFromEngagementDocs(documents: EngagementDocument[]): Promise<ExtractedFinancials> {
+export async function extractFinancialsFromEngagementDocs(
+  documents: EngagementDocument[]
+): Promise<ExtractedFinancials> {
   const response = await fetch('/api/extract-financials', {
     method: 'POST',
     headers: {
@@ -34,26 +40,31 @@ export async function extractFinancialsFromEngagementDocs(documents: EngagementD
   return data as ExtractedFinancials;
 }
 
-export async function extractFinancialsFromFiles(files: File[]): Promise<ExtractedFinancials> {
-  const docs: EngagementDocument[] = await Promise.all(
-    files.map(async (file, idx) => {
-      const dataUrl = await new Promise<string>((resolve) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result as string);
-        reader.readAsDataURL(file);
-      });
-      return {
-        id: `legacy-${idx}`,
-        file_name: file.name,
-        category: 'CY_FINANCIAL_STATEMENTS',
-        mime_type: file.type || 'application/octet-stream',
-        file_size_bytes: file.size,
-        data_url: dataUrl,
-        uploaded_by_id: 'legacy',
-        uploaded_by_name: 'Legacy',
-        uploaded_at: new Date().toISOString(),
-      };
-    })
-  );
-  return extractFinancialsFromEngagementDocs(docs);
+export async function verifyEngagementDocsWithAi(payload: {
+  documents: EngagementDocument[];
+  submittedValues: {
+    cy_revenue: number;
+    py_revenue: number;
+    cy_assets: number;
+    py_assets: number;
+    cy_expenses: number;
+    py_expenses: number;
+    py_audit_fee: number;
+    quoted_audit_fee: number;
+  };
+}): Promise<AiVerificationResult> {
+  const response = await fetch('/api/verify-documents', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data.error || 'Failed to verify engagement documents.');
+  }
+
+  return data as AiVerificationResult;
 }
