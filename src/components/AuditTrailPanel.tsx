@@ -64,25 +64,44 @@ export const AuditTrailPanel: React.FC<AuditTrailProps> = ({
         {filteredLogs.length === 0 ? (
           <p className="text-xs text-[#303841]/55 py-6 text-center">No audit events recorded yet.</p>
         ) : (
-          filteredLogs.map((log) => (
-            <div key={log.id} className="py-2.5 flex items-start justify-between gap-4 text-xs">
-              <div>
-                <p className="font-semibold text-[#303841]">
-                  {log.actorName || log.actor_name}{' '}
-                  <span className="text-[#303841]/55 font-normal">
-                    ({log.actorRole || log.actor_role})
-                  </span>
-                </p>
-                <p className="text-[#303841]/85 mt-0.5">{log.summary || log.details}</p>
-                <p className="text-[11px] text-[#303841]/55 mt-0.5 font-mono">
-                  Action: {log.action} · Hash: {(log.hash || '').slice(0, 12)}…
-                </p>
+          filteredLogs.map((log) => {
+            const meta = log.metadata as
+              | {
+                  clientName?: string;
+                  jobRef?: string;
+                  partnerName?: string;
+                  reason?: string;
+                }
+              | undefined;
+            return (
+              <div key={log.id} className="py-2.5 flex items-start justify-between gap-4 text-xs">
+                <div className="space-y-1">
+                  <p className="font-semibold text-[#303841]">
+                    {log.actorName || log.actor_name}{' '}
+                    <span className="text-[#303841]/55 font-normal">
+                      ({log.actorRole || log.actor_role})
+                    </span>
+                  </p>
+                  <p className="text-[#303841]/85">{log.summary || log.details}</p>
+                  {log.action === 'PARTNER_SUBMISSION_DELETED' && meta?.reason && (
+                    <div className="rounded border border-[#FF5722]/30 bg-[#FF5722]/5 px-2.5 py-1.5 text-[11px] text-[#303841]">
+                      <span className="font-semibold text-[#FF5722]">Partner Deletion Record:</span>{' '}
+                      Client: <strong>{meta.clientName || log.client_name}</strong> · Job Ref:{' '}
+                      <strong className="font-mono">{meta.jobRef || log.entityId}</strong> · Partner:{' '}
+                      <strong>{meta.partnerName || log.actorName}</strong> · Reason:{' '}
+                      <em>&ldquo;{meta.reason}&rdquo;</em>
+                    </div>
+                  )}
+                  <p className="text-[11px] text-[#303841]/55 font-mono">
+                    Action: {log.action} · Hash: {(log.hash || '').slice(0, 12)}…
+                  </p>
+                </div>
+                <span className="text-[11px] text-[#303841]/55 whitespace-nowrap font-mono tabular-nums">
+                  {new Date(log.timestamp).toLocaleString()}
+                </span>
               </div>
-              <span className="text-[11px] text-[#303841]/55 whitespace-nowrap font-mono tabular-nums">
-                {new Date(log.timestamp).toLocaleString()}
-              </span>
-            </div>
-          ))
+            );
+          })
         )}
       </div>
     </div>

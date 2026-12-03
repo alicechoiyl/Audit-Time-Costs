@@ -1,14 +1,17 @@
 import React, { useState } from 'react';
 import {
+  Archive,
   KeyRound,
   LockOpen,
   ShieldCheck,
   UserCheck,
   UserPlus,
+  Users,
   UserX,
 } from 'lucide-react';
 import type {
   AuditLogEntry,
+  DeletedSubmissionBackup,
   Department,
   ExecutorTier,
   StaffMember,
@@ -21,13 +24,23 @@ import {
 import { getPrimaryRoleLabel, hasRole } from '../utils/permissions';
 import { EXECUTOR_TIER_RATES } from '../utils/rpg7';
 import { AuditTrailPanel } from './AuditTrailPanel';
+import { DeletedSubmissionsBackupPanel } from './DeletedSubmissionsBackupPanel';
 
 interface RosterViewProps {
   currentUser: StaffMember;
   auditLogs: readonly AuditLogEntry[];
+  deletedBackups: DeletedSubmissionBackup[];
   onRosterUpdated: (nextRoster: StaffMember[], reason?: string) => void;
   onUnlockAccount: (target: StaffMember) => void;
   onTriggerPasswordReset: (target: StaffMember) => void;
+  onRestoreBackup: (backupId: string) => Promise<void>;
+  onRequestPurgeOtp: (backupId: string) => Promise<{ ok: boolean; error?: string }>;
+  onPurgeBackup: (
+    backupId: string,
+    otpCode: string,
+    retentionNote: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onNotifyBackupDownload?: (message: string) => void;
 }
 
 const ALL_ROLES: { key: SystemRole; label: string }[] = [
@@ -35,7 +48,6 @@ const ALL_ROLES: { key: SystemRole; label: string }[] = [
   { key: 'REVIEWER', label: 'Reviewer' },
   { key: 'MANAGER', label: 'Manager (L1)' },
   { key: 'PARTNER', label: 'Partner (L2)' },
-  { key: 'AUDIT_ADMIN', label: 'Audit Admin' },
   { key: 'SYSTEM_ADMIN', label: 'System Admin' },
 ];
 
@@ -48,12 +60,18 @@ const ALL_DEPARTMENTS: { key: Department; label: string }[] = [
 export const RosterView: React.FC<RosterViewProps> = ({
   currentUser,
   auditLogs,
+  deletedBackups,
   onRosterUpdated,
   onUnlockAccount,
   onTriggerPasswordReset,
+  onRestoreBackup,
+  onRequestPurgeOtp,
+  onPurgeBackup,
+  onNotifyBackupDownload,
 }) => {
   const [roster, setRoster] = useState<StaffMember[]>(() => getStoredDepartmentRoster());
   const [showAddForm, setShowAddForm] = useState(false);
+  const [adminTab, setAdminTab] = useState<'staff_audit' | 'deleted_backups'>('staff_audit');
 
   // Add new staff state
   const [newName, setNewName] = useState('');
@@ -64,6 +82,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
   const [newDepts, setNewDepts] = useState<Department[]>(['AUDIT']);
 
   const isSystemAdmin = hasRole(currentUser, 'SYSTEM_ADMIN');
+  const effectiveTab = isSystemAdmin ? adminTab : 'staff_audit';
 
   const commitRoster = (next: StaffMember[], reason: string) => {
     setRoster(next);
@@ -152,7 +171,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
           </p>
         </div>
 
-        {isSystemAdmin && (
+        {isSystemAdmin && effectiveTab === 'staff_audit' && (
           <button
             type="button"
             onClick={() => setShowAddForm((v) => !v)}
@@ -164,7 +183,57 @@ export const RosterView: React.FC<RosterViewProps> = ({
         )}
       </div>
 
-      {/* Tier Rate Legend */}
+      {/* System Admin Console Tabs (Deleted Submissions Backup strictly hidden for non-System Admins) */}
+      {isSystemAdmin && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-[#303841]/15 pb-3">
+          <button
+            type="button"
+            onClick={() => setAdminTab('staff_audit')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+              effectiveTab === 'staff_audit'
+                ? 'bg-[#303841] text-white'
+                : 'bg-white border border-[#303841]/20 text-[#303841] hover:bg-[#EFE8DD]/60'
+            }`}
+          >
+            <Users className="h-3.5 w-3.5 text-[#76ABAE]" />
+            Staff, Roles &amp; Audit Trail
+          </button>
+          <button
+            type="button"
+            onClick={() => setAdminTab('deleted_backups')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+              effectiveTab === 'deleted_backups'
+                ? 'bg-[#303841] text-white'
+                : 'bg-white border border-[#303841]/20 text-[#303841] hover:bg-[#EFE8DD]/60'
+            }`}
+          >
+            <Archive className="h-3.5 w-3.5 text-[#FF5722]" />
+            Deleted Submissions Backup
+            <span
+              className={`ml-1 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums ${
+                effectiveTab === 'deleted_backups'
+                  ? 'bg-[#FF5722] text-white'
+                  : 'bg-[#EFE8DD] text-[#303841]'
+              }`}
+            >
+              {deletedBackups.length}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {effectiveTab === 'deleted_backups' && isSystemAdmin ? (
+        <DeletedSubmissionsBackupPanel
+          currentUser={currentUser}
+          backups={deletedBackups}
+          onRestoreBackup={onRestoreBackup}
+          onRequestPurgeOtp={onRequestPurgeOtp}
+          onPurgeBackup={onPurgeBackup}
+          onNotifyDownload={onNotifyBackupDownload}
+        />
+      ) : (
+        <>
+          {/* Tier Rate Legend */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
         <div className="rounded-md border border-[#303841]/15 bg-white p-3 text-xs">
           <p className="text-[#303841]/60 font-semibold">Executor L1</p>
@@ -438,14 +507,16 @@ export const RosterView: React.FC<RosterViewProps> = ({
         </div>
       </div>
 
-      {/* Strictly System Admin Only Activity Audit Trail */}
-      {isSystemAdmin ? (
-        <AuditTrailPanel logs={auditLogs} userRole={currentUser.roles.join(',')} />
-      ) : (
-        <div className="rounded-md border border-[#303841]/15 bg-white p-4 text-xs text-[#303841]/70 flex items-center gap-2">
-          <ShieldCheck className="h-4 w-4 text-[#76ABAE]" />
-          Activity Audit Trail &amp; Role Modification Controls are restricted to System Admin profiles.
-        </div>
+          {/* Strictly System Admin Only Activity Audit Trail */}
+          {isSystemAdmin ? (
+            <AuditTrailPanel logs={auditLogs} userRole={currentUser.roles.join(',')} />
+          ) : (
+            <div className="rounded-md border border-[#303841]/15 bg-white p-4 text-xs text-[#303841]/70 flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-[#76ABAE]" />
+              Activity Audit Trail, Deleted Submissions Backup &amp; Role Modification Controls are restricted to System Admin profiles.
+            </div>
+          )}
+        </>
       )}
     </div>
   );

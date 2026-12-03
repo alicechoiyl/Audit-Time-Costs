@@ -3,7 +3,6 @@ import {
   Briefcase,
   Calculator,
   Clock,
-  FileCheck2,
   Lock,
   Mail,
   Menu,
@@ -12,12 +11,15 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  ApproverAmendmentEntry,
   AuditEngagement,
   AuditLogEntry,
+  DeletedSubmissionBackup,
   Department,
   EngagementNotification,
   IndependenceSignOff,
   MilestoneStep,
+  PartnerFeeDecisionPayload,
   StaffMember,
   TimeCostEntry,
 } from './types/audit';
@@ -36,14 +38,24 @@ import {
   createSeedTimeEntries,
 } from './data/seedEngagements';
 import {
+  calculateHourBudgetBreakdown,
+  computeActiveEngagementFee,
   formatDateDisplay,
   formatRM,
+  getConfirmedFeeBreakdown,
+  getDepartmentFirmEntity,
   getDepartmentLabel,
+  getEngagementJobReference,
   getExecutorRateForTier,
 } from './utils/rpg7';
 import {
-  canDeleteEngagement,
+  buildEffectiveIndependenceDeclarations,
+  getDeclarationDateIso,
+  getDeclarationDateString,
+} from './utils/independenceExporter';
+import {
   canAccessDangerZone,
+  canManageDeletedBackups,
   evaluateEngagementAccess,
   getPrimaryRoleLabel,
   hasAnyRole,
@@ -54,23 +66,29 @@ import {
   normalizeLegacyAuditLogs,
   type CreateAuditLogInput,
 } from './utils/auditLogChain';
+import { generateSalt, hashPassword } from './utils/authCrypto';
 import { EngagementList } from './components/EngagementList';
 import { EngagementWorkspace } from './components/EngagementWorkspace';
 import { TimeCostsLedgerView } from './components/TimeCostsLedgerView';
-import { AuditAdminHandoverView } from './components/AuditAdminHandoverView';
 import { NotificationDrawer } from './components/NotificationDrawer';
 import { RosterView } from './components/RosterView';
 import { Rpg7ReferenceView } from './components/Rpg7ReferenceView';
 import { AuthLandingView } from './components/AuthLandingView';
 import { IndependenceDeclarationModal } from './components/IndependenceDeclarationModal';
+import { ScrollToTopButton } from './components/ScrollToTopButton';
+import {
+  migrateLegacyEngagementsToIndexedDB,
+  stripDocumentBinariesForLocalStorage,
+} from './utils/documentStorage';
 
 const STORAGE_ENGAGEMENTS_KEY = 'meridian_timecost_engagements_v4';
 const STORAGE_TIME_ENTRIES_KEY = 'meridian_timecost_entries_v4';
 const STORAGE_NOTIFICATIONS_KEY = 'meridian_timecost_notifications_v4';
 const STORAGE_SESSION_KEY = 'meridian_timecost_session_v4';
 const STORAGE_AUDIT_LOGS_KEY = 'meridian_timecost_audit_logs_v4';
+const STORAGE_DELETED_BACKUPS_KEY = 'meridian_timecost_deleted_backups_v4';
 
-type NavView = 'engagements' | 'time_ledger' | 'handover' | 'rpg7' | 'roster';
+type NavView = 'engagements' | 'time_ledger' | 'rpg7' | 'roster';
 
 export function App() {
   const [roster, setRoster] = useState<StaffMember[]>(() => getStoredDepartmentRoster());
@@ -93,11 +111,106 @@ export function App() {
   const [showAuthPortal, setShowAuthPortal] = useState(false);
 
   const [engagements, setEngagements] = useState<AuditEngagement[]>(() => {
+    const seedFileNumbers: Record<string, string> = {
+      'ENG-2026-001': 'AUD-1042',
+      'ENG-2026-002': 'AUD-1088',
+    };
+    const seedAuditStartYears: Record<string, string> = {
+      'ENG-2026-001': '2021',
+      'ENG-2026-002': '2019',
+    };
+    const seedCompanyAddresses: Record<string, string> = {
+      'ENG-2026-001': 'No. 18, Jalan Kempas Utama 2/4,\nTaman Kempas Utama,\n81200 Johor Bahru, Johor.',
+      'ENG-2026-002': 'PLO 42, Jalan Teknologi 5,\nKawasan Perindustrian Senai,\n81400 Senai, Johor.',
+    };
+    const seedDeclarationDates: Record<string, string> = {
+      'ENG-2026-001': '2026-11-20',
+      'ENG-2026-002': '2026-11-12',
+    };
     try {
       const saved = localStorage.getItem(STORAGE_ENGAGEMENTS_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed.map((eng: AuditEngagement) => {
+            if (eng.department !== 'AUDIT') return eng;
+            let nextEng = eng;
+            if (
+              nextEng.client_info &&
+              nextEng.client_info.file_number === undefined &&
+              seedFileNumbers[nextEng.engagement_id]
+            ) {
+              nextEng = {
+                ...nextEng,
+                client_info: {
+                  ...nextEng.client_info,
+                  file_number: seedFileNumbers[nextEng.engagement_id],
+                },
+              };
+            }
+            if (
+              nextEng.client_info &&
+              nextEng.client_info.audit_start_year === undefined &&
+              seedAuditStartYears[nextEng.engagement_id]
+            ) {
+              nextEng = {
+                ...nextEng,
+                client_info: {
+                  ...nextEng.client_info,
+                  audit_start_year: seedAuditStartYears[nextEng.engagement_id],
+                },
+              };
+            }
+            if (
+              nextEng.client_info &&
+              nextEng.client_info.company_address === undefined &&
+              seedCompanyAddresses[nextEng.engagement_id]
+            ) {
+              nextEng = {
+                ...nextEng,
+                client_info: {
+                  ...nextEng.client_info,
+                  company_address: seedCompanyAddresses[nextEng.engagement_id],
+                },
+              };
+            }
+            if (
+              nextEng.independence &&
+              !nextEng.independence.declaration_date &&
+              seedDeclarationDates[nextEng.engagement_id]
+            ) {
+              const declDate = seedDeclarationDates[nextEng.engagement_id];
+              nextEng = {
+                ...nextEng,
+                independence: {
+                  ...nextEng.independence,
+                  declaration_date: declDate,
+                  declarations: (nextEng.independence.declarations || []).map((d) =>
+                    d.status === 'CONFIRMED' && !d.declaration_date
+                      ? { ...d, declaration_date: declDate }
+                      : d
+                  ),
+                },
+              };
+            }
+            const rate =
+              nextEng.time_budget?.charge_out_rate ||
+              getExecutorRateForTier(nextEng.time_budget?.executor_tier);
+            const activeFee = computeActiveEngagementFee(nextEng);
+            const hourBreakdown = calculateHourBudgetBreakdown(activeFee, rate);
+            return {
+              ...nextEng,
+              time_budget: {
+                ...nextEng.time_budget,
+                charge_out_rate: rate,
+                active_engagement_fee: activeFee,
+                total_allowable_hours: hourBreakdown.totalAllowableHours,
+                clear_review_reserve_hours: hourBreakdown.clearReviewReserveHours,
+                allowed_hours_cap: hourBreakdown.plannableSectionCapHours,
+              },
+            };
+          });
+        }
       }
     } catch {
       // Fallback
@@ -123,7 +236,12 @@ export function App() {
       const saved = localStorage.getItem(STORAGE_NOTIFICATIONS_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed;
+        if (Array.isArray(parsed)) {
+          return parsed.filter(
+            (n: EngagementNotification) =>
+              n.id !== 'notif-seed-admin' && n.trigger_event !== 'AUDIT_ADMIN_HANDOVER'
+          );
+        }
       }
     } catch {
       // Fallback
@@ -144,6 +262,19 @@ export function App() {
     return [];
   });
 
+  const [deletedBackups, setDeletedBackups] = useState<DeletedSubmissionBackup[]>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_DELETED_BACKUPS_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // Fallback
+    }
+    return [];
+  });
+
   const [activeNav, setActiveNav] = useState<NavView>('engagements');
   const [selectedEngagementId, setSelectedEngagementId] = useState<string | null>(null);
   const [isOutboxOpen, setIsOutboxOpen] = useState(false);
@@ -153,6 +284,28 @@ export function App() {
     engagementId: string;
     targetUserId?: string;
   } | null>(null);
+  const [partnerEnvConfigured, setPartnerEnvConfigured] = useState(false);
+  const [serverClaimedPartnerIds, setServerClaimedPartnerIds] = useState<string[]>([]);
+  const [approverBaselines, setApproverBaselines] = useState<Record<string, AuditEngagement>>({});
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/auth/partner-password/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data) return;
+        setPartnerEnvConfigured(Boolean(data.envConfigured));
+        if (Array.isArray(data.claimedUserIds)) {
+          setServerClaimedPartnerIds(data.claimedUserIds);
+        }
+      })
+      .catch(() => {
+        // Ignore offline status check
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -163,8 +316,27 @@ export function App() {
   }, [currentUser]);
 
   useEffect(() => {
+    let active = true;
+    migrateLegacyEngagementsToIndexedDB(engagements)
+      .then(({ engagements: migrated, migratedCount }) => {
+        if (active && migratedCount > 0) {
+          setEngagements(migrated);
+        }
+      })
+      .catch(() => {
+        // Ignore IndexedDB unavailable in non-standard contexts
+      });
+    return () => {
+      active = false;
+    };
+    // Run once on initial boot to offload any legacy localStorage data_url payloads into IndexedDB
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_ENGAGEMENTS_KEY, JSON.stringify(engagements));
+      const compactEngagements = stripDocumentBinariesForLocalStorage(engagements);
+      localStorage.setItem(STORAGE_ENGAGEMENTS_KEY, JSON.stringify(compactEngagements));
     } catch {
       // Ignore
     }
@@ -193,6 +365,14 @@ export function App() {
       // Ignore
     }
   }, [auditLogs]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_DELETED_BACKUPS_KEY, JSON.stringify(deletedBackups));
+    } catch {
+      // Ignore
+    }
+  }, [deletedBackups]);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -304,7 +484,12 @@ export function App() {
 
   const handleCreateNewEngagement = (dept: Department) => {
     const prefix = dept === 'AUDIT' ? 'ENG' : dept === 'ACCOUNTS' ? 'ACC' : 'FIN';
-    const nextNum = engagements.length + 1;
+    const maxExistingNum = engagements.reduce((max, item) => {
+      const match = item.engagement_id.match(/(\d+)$/);
+      const num = match ? parseInt(match[1], 10) : 0;
+      return num > max ? num : max;
+    }, 0);
+    const nextNum = Math.max(engagements.length, maxExistingNum) + 1;
     const newId = `${prefix}-2026-${String(nextNum).padStart(3, '0')}`;
     const sections =
       dept === 'AUDIT' ? createEmpty26Sections() : createAccountsFinanceSections(dept);
@@ -320,6 +505,21 @@ export function App() {
       updated_at: new Date().toISOString(),
       created_by_id: currentUser.id,
       client_info: {
+        ...(dept === 'AUDIT'
+          ? {
+              file_number: '',
+              audit_start_year: '',
+              company_address: '',
+              company_address_line1: '',
+              company_address_line2: '',
+              company_address_line3: '',
+              company_address_line4: '',
+              target_fee_category: 'AUDIT_FEE' as const,
+              target_fee_categories: ['AUDIT_FEE' as const],
+            }
+          : {
+              target_fee_categories: [],
+            }),
         client_name: '',
         registration_no: '',
         fye_date: '',
@@ -357,19 +557,37 @@ export function App() {
         tax_handled_by_firm: false,
         tax_agent_external: false,
         py_tax_fee: 0,
+        compilation_na: false,
+        py_compilation_fee: 0,
+        mbrs_na: false,
+        py_mbrs_fee: 0,
+        mitrs_na: false,
+        py_mitrs_fee: 0,
       },
       quotation: {
         quotation_issued: false,
         quotation_type: 'NONE',
-        quotation_ref: '',
-        quotation_date: '',
         tax_included: false,
         fixed_audit_fee: 0,
         fixed_tax_fee: 0,
+        fixed_compilation_fee: 0,
+        fixed_mbrs_fee: 0,
+        fixed_mitrs_fee: 0,
+        audit_is_range: false,
+        compilation_is_range: false,
+        mbrs_is_range: false,
+        tax_is_range: false,
+        mitrs_is_range: false,
         range_audit_min: 0,
         range_audit_max: 0,
         range_tax_min: 0,
         range_tax_max: 0,
+        range_compilation_min: 0,
+        range_compilation_max: 0,
+        range_mbrs_min: 0,
+        range_mbrs_max: 0,
+        range_mitrs_min: 0,
+        range_mitrs_max: 0,
       },
       schedule: {
         commencement_date: '',
@@ -395,6 +613,7 @@ export function App() {
       },
       independence: {
         generated_at: '',
+        ...(dept === 'AUDIT' ? { declaration_date: new Date().toISOString().slice(0, 10) } : {}),
         declarations: [],
       },
       ai_verification: {
@@ -419,7 +638,7 @@ export function App() {
         partner_approved_at: '',
         decided_cy_audit_fee: null,
         decided_mbrs_fee: null,
-        decided_ny_audit_fee: null,
+        decided_tax_fee: null,
         fee_variance_reason: '',
         last_return_note: '',
         last_returned_by: '',
@@ -428,6 +647,7 @@ export function App() {
         audit_admin_completed_by: '',
       },
       documents: [],
+      amendment_history: [],
     };
 
     setEngagements((prev) => [created, ...prev]);
@@ -441,9 +661,38 @@ export function App() {
       entityType: 'ENGAGEMENT',
       entityId: newId,
       clientName: 'New Engagement',
-      summary: `Created ${getDepartmentLabel(dept)} draft engagement ${newId}`,
+      summary:
+        dept === 'AUDIT'
+          ? `Created Audit draft engagement (pending File Number & FYE)`
+          : `Created ${getDepartmentLabel(dept)} draft engagement ${newId}`,
     });
-    showToast(`Created ${getDepartmentLabel(dept)} engagement draft ${newId}.`);
+    showToast(
+      dept === 'AUDIT'
+        ? 'Created Audit engagement draft — enter File Number and FYE to generate Job Reference.'
+        : `Created ${getDepartmentLabel(dept)} engagement draft ${newId}.`
+    );
+  };
+
+  const handleSaveDraft = (eng: AuditEngagement) => {
+    const now = new Date().toISOString();
+    const saved: AuditEngagement = {
+      ...eng,
+      updated_at: now,
+    };
+    handleUpdateEngagement(saved);
+    const clientLabel = saved.client_info.client_name?.trim() || 'Untitled New Engagement';
+    const jobRef = getEngagementJobReference(saved);
+    appendAuditLog({
+      actorId: currentUser.id,
+      actorName: currentUser.name,
+      actorRole: currentUser.roles.join(', '),
+      action: 'ENGAGEMENT_DRAFT_SAVED',
+      entityType: 'ENGAGEMENT',
+      entityId: saved.engagement_id,
+      clientName: clientLabel,
+      summary: `Saved draft progress for "${clientLabel}" (${jobRef}) without triggering approval or e-signature emails`,
+    });
+    showToast(`Saved draft "${clientLabel}" — no approval or e-signature emails triggered.`);
   };
 
   // Exact Department-Routed Submit + Return Resubmission Logic
@@ -457,33 +706,10 @@ export function App() {
     const nextStatus = routeDirectToLevel2 ? 'PENDING_LEVEL_2' : 'PENDING_LEVEL_1';
 
     // Auto-generate Independence Declaration items for Audit on submission
-    let nextDeclarations = eng.independence.declarations || [];
-    if (isAudit) {
-      const existingByKey = new Map(
-        nextDeclarations.map((d) => [`${d.user_id}:${d.team_role}`, d])
-      );
-      const assembled: IndependenceSignOff[] = [];
-      const addMembers = (ids: string[], role: IndependenceSignOff['team_role']) => {
-        ids.forEach((uid) => {
-          const staff = roster.find((s) => s.id === uid);
-          if (!staff) return;
-          const prev = existingByKey.get(`${uid}:${role}`);
-          assembled.push(
-            prev || {
-              user_id: staff.id,
-              user_name: staff.name,
-              user_email: staff.email,
-              team_role: role,
-              status: 'PENDING',
-            }
-          );
-        });
-      };
-      addMembers(eng.team_assignment.pic_ids, 'JOB_PIC');
-      addMembers(eng.team_assignment.first_reviewer_ids, 'FIRST_REVIEWER');
-      addMembers(eng.team_assignment.second_reviewer_ids, 'SECOND_REVIEWER');
-      nextDeclarations = assembled;
-    }
+    // (Includes Job PIC(s), 1st Reviewer(s), 2nd Reviewer(s), AND Audit Partner)
+    const nextDeclarations: IndependenceSignOff[] = isAudit
+      ? buildEffectiveIndependenceDeclarations(eng, roster)
+      : eng.independence.declarations || [];
 
     const updated: AuditEngagement = {
       ...eng,
@@ -507,8 +733,13 @@ export function App() {
       },
     };
     handleUpdateEngagement(updated);
+    setApproverBaselines((prev) => ({
+      ...prev,
+      [`${updated.engagement_id}:${updated.status}`]: structuredClone(updated),
+    }));
 
     // Notify Level 1 or Level 2 approvers
+    const entity = getDepartmentFirmEntity(eng.department);
     if (nextStatus === 'PENDING_LEVEL_1') {
       const managers = roster.filter((s) => s.roles.includes('MANAGER') && s.is_active);
       pushNotification({
@@ -518,17 +749,19 @@ export function App() {
         trigger_event: 'SUBMITTED_TO_LEVEL_1',
         recipient_ids: managers.map((m) => m.id),
         recipient_labels: managers.map((m) => `${m.name} (Manager L1)`),
-        title: `Level 1 Approval Required — ${eng.client_info.client_name}`,
-        message: `${currentUser.name} submitted Audit budget (${eng.time_budget.total_planned_hours.toFixed(
+        title: `[${entity.displayWithReg}] Level 1 Approval Required — ${eng.client_info.client_name}`,
+        message: `${currentUser.name} submitted ${entity.displayWithReg} Audit budget (${eng.time_budget.total_planned_hours.toFixed(
           1
         )} / ${eng.time_budget.allowed_hours_cap.toFixed(1)} hrs) for Level 1 review.`,
         details: [
+          { label: 'Entity', value: entity.displayWithReg },
           { label: 'Department', value: 'Audit' },
           { label: 'Active Pool', value: formatRM(eng.time_budget.active_engagement_fee) },
         ],
       });
 
-      // Dispatch clickable Independence E-Sign email outbox notifications for every team member
+      // Dispatch direct Confirm & E-Sign email links to every assigned Audit team member (PICs, Reviewers, Partner)
+      const declDateLabel = getDeclarationDateString(updated);
       nextDeclarations
         .filter((d) => d.status === 'PENDING')
         .forEach((decl) => {
@@ -539,18 +772,20 @@ export function App() {
             trigger_event: 'INDEPENDENCE_REQUEST',
             recipient_ids: [decl.user_id],
             recipient_emails: [decl.user_email],
-            recipient_labels: [`${decl.user_name} <${decl.user_email}>`],
-            title: `Action Required: E-Sign Letter of Independence (${eng.client_info.client_name})`,
-            message: `You are assigned to ${eng.client_info.client_name}. Open the declaration link below to confirm independence.`,
+            recipient_labels: [`${decl.user_name} (${decl.position_title || decl.team_role})`],
+            title: `[Ing Wang & Co. (Firm No. AF-1499)] E-Sign Letter of Independence (${eng.client_info.client_name})`,
+            message: `You are assigned as ${decl.position_title || decl.team_role} on ${eng.client_info.client_name}. Click the Confirm & E-Sign link below to confirm your Ing Wang & Co. (Firm No. AF-1499) Independence Declaration dated ${declDateLabel}.`,
             details: [
+              { label: 'Entity', value: 'Ing Wang & Co. (Firm No. AF-1499)' },
               { label: 'Client', value: eng.client_info.client_name },
-              { label: 'Team Role', value: decl.team_role },
+              { label: 'Declaration Date', value: declDateLabel },
+              { label: 'Position', value: decl.position_title || decl.team_role },
             ],
             confirmation_link: {
               engagement_id: eng.engagement_id,
               recipient_user_id: decl.user_id,
               recipient_name: decl.user_name,
-              label: 'Open Independence Declaration & E-Sign',
+              label: 'Confirm & E-Sign Independence Declaration',
             },
           });
         });
@@ -563,7 +798,7 @@ export function App() {
         entityType: 'ENGAGEMENT',
         entityId: eng.engagement_id,
         clientName: eng.client_info.client_name,
-        summary: `Submitted ${eng.engagement_id} to Level 1 Manager & dispatched ${nextDeclarations.length} Independence links`,
+        summary: `Submitted ${getEngagementJobReference(eng)} to Level 1 Manager & dispatched ${nextDeclarations.length} Independence links`,
       });
       showToast(`Submitted ${eng.client_info.client_name} to Level 1 Manager & sent Independence emails.`);
     } else {
@@ -575,11 +810,12 @@ export function App() {
         trigger_event: 'SUBMITTED_TO_LEVEL_2',
         recipient_ids: partners.map((p) => p.id),
         recipient_labels: partners.map((p) => `${p.name} (Partner L2)`),
-        title: `Direct Level 2 Partner Review — ${eng.client_info.client_name}`,
-        message: `${currentUser.name} submitted ${getDepartmentLabel(eng.department)} job directly to Level 2 Partner${
+        title: `[${entity.displayWithReg}] Direct Level 2 Partner Review — ${eng.client_info.client_name}`,
+        message: `${currentUser.name} submitted ${entity.displayWithReg} (${getDepartmentLabel(eng.department)}) job directly to Level 2 Partner${
           eng.approvals.return_origin === 'LEVEL_2' ? ' (L2 Return Resubmission)' : ' (L1 Bypassed)'
         }.`,
         details: [
+          { label: 'Entity', value: entity.displayWithReg },
           { label: 'Department', value: getDepartmentLabel(eng.department) },
           { label: 'Active Pool', value: formatRM(eng.time_budget.active_engagement_fee) },
         ],
@@ -593,7 +829,7 @@ export function App() {
         entityType: 'ENGAGEMENT',
         entityId: eng.engagement_id,
         clientName: eng.client_info.client_name,
-        summary: `Routed ${eng.engagement_id} (${getDepartmentLabel(eng.department)}) directly to Level 2 Partner`,
+        summary: `Routed ${getEngagementJobReference(eng)} (${entity.displayWithReg} · ${getDepartmentLabel(eng.department)}) directly to Level 2 Partner`,
       });
       showToast(`Submitted ${eng.client_info.client_name} directly to Level 2 Partner.`);
     }
@@ -601,15 +837,18 @@ export function App() {
 
   const handleConfirmIndependenceESign = (engagementId: string, signerUserId: string) => {
     const targetEng = engagements.find((e) => e.engagement_id === engagementId);
-    if (!targetEng) return;
+    if (!targetEng || targetEng.department !== 'AUDIT') return;
 
     const now = new Date().toISOString();
-    const updatedDecls: IndependenceSignOff[] = targetEng.independence.declarations.map((d) =>
+    const effectiveDeclDate = getDeclarationDateIso(targetEng) || now.slice(0, 10);
+    const effective = buildEffectiveIndependenceDeclarations(targetEng, roster);
+    const updatedDecls: IndependenceSignOff[] = effective.map((d) =>
       d.user_id === signerUserId
         ? {
             ...d,
             status: 'CONFIRMED' as const,
             confirmed_at: now,
+            declaration_date: effectiveDeclDate,
             signature_hash: `IND-${d.user_id.slice(-4).toUpperCase()}-${Math.random()
               .toString(16)
               .slice(2, 6)
@@ -622,13 +861,15 @@ export function App() {
       ...targetEng,
       updated_at: now,
       independence: {
-        ...targetEng.independence,
+        generated_at: targetEng.independence.generated_at || now,
+        declaration_date: targetEng.independence.declaration_date || effectiveDeclDate,
         declarations: updatedDecls,
       },
     };
     handleUpdateEngagement(updated);
 
     const signer = updatedDecls.find((d) => d.user_id === signerUserId);
+    const formattedDeclDate = getDeclarationDateString(updated);
     appendAuditLog({
       actorId: signerUserId,
       actorName: signer?.user_name || currentUser.name,
@@ -637,28 +878,96 @@ export function App() {
       entityType: 'ENGAGEMENT',
       entityId: engagementId,
       clientName: targetEng.client_info.client_name,
-      summary: `${signer?.user_name || signerUserId} digitally e-signed Independence Declaration for ${targetEng.client_info.client_name}`,
+      summary: `${signer?.user_name || signerUserId} digitally e-signed Independence Declaration (dated ${formattedDeclDate}) for ${targetEng.client_info.client_name}`,
     });
-    showToast(`Recorded Independence e-signature for ${signer?.user_name || 'team member'}.`);
+    showToast(
+      `Recorded Independence e-signature for ${signer?.user_name || 'team member'} (Declaration Date: ${formattedDeclDate}).`
+    );
   };
 
-  const handleLevel1Approve = (eng: AuditEngagement, notes: string) => {
+  const handleSaveApproverAmendments = (
+    eng: AuditEngagement,
+    entries: ApproverAmendmentEntry[]
+  ) => {
+    if (entries.length === 0) return;
+    const now = new Date().toISOString();
+    const updated: AuditEngagement = {
+      ...eng,
+      updated_at: now,
+      amendment_history: [...(eng.amendment_history || []), ...entries],
+    };
+    handleUpdateEngagement(updated);
+    setApproverBaselines((prev) => ({
+      ...prev,
+      [`${updated.engagement_id}:${updated.status}`]: structuredClone(updated),
+    }));
+    const clientLabel = updated.client_info.client_name?.trim() || updated.engagement_id;
+    appendAuditLog({
+      actorId: currentUser.id,
+      actorName: currentUser.name,
+      actorRole: currentUser.roles.join(', '),
+      action: 'APPROVER_AMENDMENTS_SAVED',
+      entityType: 'ENGAGEMENT',
+      entityId: updated.engagement_id,
+      clientName: clientLabel,
+      summary: `Saved ${entries.length} approver amendment${entries.length === 1 ? '' : 's'} on ${getEngagementJobReference(updated)}: ${entries
+        .map((e) => `${e.field_label} (${e.old_value} → ${e.new_value})`)
+        .join('; ')}`,
+    });
+    showToast(
+      `Saved ${entries.length} approver amendment${entries.length === 1 ? '' : 's'} to Approval & Amendment History Log.`
+    );
+  };
+
+  const handleLevel1Approve = (
+    eng: AuditEngagement,
+    notes: string,
+    pendingAmendments: ApproverAmendmentEntry[] = []
+  ) => {
+    const now = new Date().toISOString();
+    const mergedAmendments =
+      pendingAmendments.length > 0
+        ? [...(eng.amendment_history || []), ...pendingAmendments]
+        : eng.amendment_history;
     const updated: AuditEngagement = {
       ...eng,
       status: 'PENDING_LEVEL_2',
-      updated_at: new Date().toISOString(),
+      updated_at: now,
+      amendment_history: mergedAmendments,
       approvals: {
         ...eng.approvals,
         manager_approved: true,
         manager_approver_id: currentUser.id,
         manager_approver_name: currentUser.name,
-        manager_approved_at: new Date().toISOString(),
+        manager_approved_at: now,
         manager_notes: notes,
       },
     };
     handleUpdateEngagement(updated);
+    setApproverBaselines((prev) => {
+      const next = { ...prev };
+      delete next[`${eng.engagement_id}:PENDING_LEVEL_1`];
+      next[`${updated.engagement_id}:PENDING_LEVEL_2`] = structuredClone(updated);
+      return next;
+    });
+
+    if (pendingAmendments.length > 0) {
+      appendAuditLog({
+        actorId: currentUser.id,
+        actorName: currentUser.name,
+        actorRole: currentUser.roles.join(', '),
+        action: 'APPROVER_AMENDMENTS_SAVED',
+        entityType: 'ENGAGEMENT',
+        entityId: eng.engagement_id,
+        clientName: eng.client_info.client_name,
+        summary: `Level 1 Manager amended ${pendingAmendments.length} field(s) prior to approval: ${pendingAmendments
+          .map((e) => `${e.field_label} (${e.old_value} → ${e.new_value})`)
+          .join('; ')}`,
+      });
+    }
 
     const partners = roster.filter((s) => s.roles.includes('PARTNER') && s.is_active);
+    const l1Entity = getDepartmentFirmEntity(eng.department);
     pushNotification({
       engagement_id: eng.engagement_id,
       client_name: eng.client_info.client_name,
@@ -666,9 +975,10 @@ export function App() {
       trigger_event: 'APPROVED_BY_LEVEL_1',
       recipient_ids: partners.map((p) => p.id),
       recipient_labels: partners.map((p) => `${p.name} (Partner L2)`),
-      title: `Level 1 Approved — Ready for Partner Decision`,
-      message: `${currentUser.name} approved Level 1 review for ${eng.client_info.client_name}. Ready for Level 2 Partner CY Fee & MBRS Fee decision.`,
+      title: `[${l1Entity.displayWithReg}] Level 1 Approved — Ready for Partner Decision`,
+      message: `${currentUser.name} approved Level 1 review for ${eng.client_info.client_name} (${l1Entity.displayWithReg}). Ready for Level 2 Partner CY Fee & MBRS Fee decision.`,
       details: [
+        { label: 'Entity', value: l1Entity.displayWithReg },
         { label: 'L1 Approver', value: currentUser.name },
         { label: 'Hours Planned', value: `${eng.time_budget.total_planned_hours.toFixed(1)} hrs` },
       ],
@@ -682,16 +992,26 @@ export function App() {
       entityType: 'ENGAGEMENT',
       entityId: eng.engagement_id,
       clientName: eng.client_info.client_name,
-      summary: `Level 1 approved ${eng.engagement_id} and routed to Partner`,
+      summary: `Level 1 approved ${getEngagementJobReference(eng)} and routed to Partner`,
     });
     showToast(`Level 1 approved ${eng.client_info.client_name} and routed to Partner.`);
   };
 
-  const handleLevel1Return = (eng: AuditEngagement, note: string) => {
+  const handleLevel1Return = (
+    eng: AuditEngagement,
+    note: string,
+    pendingAmendments: ApproverAmendmentEntry[] = []
+  ) => {
+    const now = new Date().toISOString();
+    const mergedAmendments =
+      pendingAmendments.length > 0
+        ? [...(eng.amendment_history || []), ...pendingAmendments]
+        : eng.amendment_history;
     const updated: AuditEngagement = {
       ...eng,
       status: 'RETURNED_BY_LEVEL_1',
-      updated_at: new Date().toISOString(),
+      updated_at: now,
+      amendment_history: mergedAmendments,
       approvals: {
         ...eng.approvals,
         return_origin: 'LEVEL_1',
@@ -700,7 +1020,28 @@ export function App() {
       },
     };
     handleUpdateEngagement(updated);
+    setApproverBaselines((prev) => {
+      const next = { ...prev };
+      delete next[`${eng.engagement_id}:PENDING_LEVEL_1`];
+      return next;
+    });
 
+    if (pendingAmendments.length > 0) {
+      appendAuditLog({
+        actorId: currentUser.id,
+        actorName: currentUser.name,
+        actorRole: currentUser.roles.join(', '),
+        action: 'APPROVER_AMENDMENTS_SAVED',
+        entityType: 'ENGAGEMENT',
+        entityId: eng.engagement_id,
+        clientName: eng.client_info.client_name,
+        summary: `Level 1 Manager amended ${pendingAmendments.length} field(s) prior to return: ${pendingAmendments
+          .map((e) => `${e.field_label} (${e.old_value} → ${e.new_value})`)
+          .join('; ')}`,
+      });
+    }
+
+    const retL1Entity = getDepartmentFirmEntity(eng.department);
     pushNotification({
       engagement_id: eng.engagement_id,
       client_name: eng.client_info.client_name,
@@ -708,9 +1049,12 @@ export function App() {
       trigger_event: 'RETURNED_BY_LEVEL_1',
       recipient_ids: eng.team_assignment.pic_ids,
       recipient_labels: [eng.team_assignment.lead_pic_name],
-      title: `Returned by Level 1 — ${eng.client_info.client_name}`,
+      title: `[${retL1Entity.displayWithReg}] Returned by Level 1 — ${eng.client_info.client_name}`,
       message: `${currentUser.name} returned the job: "${note}".`,
-      details: [{ label: 'Return Origin', value: 'Level 1 Manager' }],
+      details: [
+        { label: 'Entity', value: retL1Entity.displayWithReg },
+        { label: 'Return Origin', value: 'Level 1 Manager' },
+      ],
     });
 
     appendAuditLog({
@@ -721,78 +1065,155 @@ export function App() {
       entityType: 'ENGAGEMENT',
       entityId: eng.engagement_id,
       clientName: eng.client_info.client_name,
-      summary: `Returned ${eng.engagement_id} from Level 1: ${note}`,
+      summary: `Returned ${getEngagementJobReference(eng)} from Level 1: ${note}`,
     });
     showToast(`Returned ${eng.client_info.client_name} to Executor.`);
   };
 
   const handleLevel2Approve = (
     eng: AuditEngagement,
-    cyFee: number,
-    mbrsFee: number,
-    nyFee: number | null,
-    reason: string
+    payload: PartnerFeeDecisionPayload,
+    pendingAmendments: ApproverAmendmentEntry[] = []
   ) => {
+    const now = new Date().toISOString();
+    const mergedAmendments =
+      pendingAmendments.length > 0
+        ? [...(eng.amendment_history || []), ...pendingAmendments]
+        : eng.amendment_history;
+
+    const legacyPrimaryFee =
+      payload.cyAuditStatus === 'CONFIRMED' && payload.cyAuditFee !== null
+        ? payload.cyAuditFee
+        : payload.cyCompilationStatus === 'CONFIRMED' && payload.cyCompilationFee !== null
+        ? payload.cyCompilationFee
+        : payload.cyAuditFee !== null
+        ? payload.cyAuditFee
+        : payload.cyCompilationFee !== null
+        ? payload.cyCompilationFee
+        : null;
+
     const updated: AuditEngagement = {
       ...eng,
       status: 'APPROVED_COMPLETED',
-      updated_at: new Date().toISOString(),
+      updated_at: now,
+      amendment_history: mergedAmendments,
       approvals: {
         ...eng.approvals,
         partner_approved: true,
         partner_approver_id: currentUser.id,
         partner_approver_name: currentUser.name,
-        partner_approved_at: new Date().toISOString(),
-        decided_cy_audit_fee: cyFee,
-        decided_mbrs_fee: mbrsFee,
-        decided_ny_audit_fee: nyFee,
-        fee_variance_reason: reason,
+        partner_approved_at: now,
+        decided_cy_audit_fee:
+          payload.cyAuditStatus === 'CONFIRMED' ? payload.cyAuditFee : legacyPrimaryFee,
+        decided_cy_audit_status: payload.cyAuditStatus,
+        decided_cy_audit_range_min:
+          payload.cyAuditStatus === 'RANGE' ? payload.cyAuditRangeMin ?? null : null,
+        decided_cy_audit_range_max:
+          payload.cyAuditStatus === 'RANGE' ? payload.cyAuditRangeMax ?? null : null,
+        decided_cy_audit_source: payload.cyAuditSource,
+        decided_cy_compilation_fee:
+          payload.cyCompilationStatus === 'CONFIRMED' ? payload.cyCompilationFee : null,
+        decided_cy_compilation_status: payload.cyCompilationStatus,
+        decided_cy_compilation_range_min:
+          payload.cyCompilationStatus === 'RANGE' ? payload.cyCompilationRangeMin ?? null : null,
+        decided_cy_compilation_range_max:
+          payload.cyCompilationStatus === 'RANGE' ? payload.cyCompilationRangeMax ?? null : null,
+        decided_cy_compilation_source: payload.cyCompilationSource,
+        decided_mbrs_fee: payload.mbrsStatus === 'CONFIRMED' ? payload.mbrsFee : 0,
+        decided_mbrs_status: payload.mbrsStatus,
+        decided_mbrs_range_min:
+          payload.mbrsStatus === 'RANGE' ? payload.mbrsRangeMin ?? null : null,
+        decided_mbrs_range_max:
+          payload.mbrsStatus === 'RANGE' ? payload.mbrsRangeMax ?? null : null,
+        decided_mbrs_source: payload.mbrsSource,
+        decided_tax_fee: payload.taxStatus === 'CONFIRMED' ? payload.taxFee : 0,
+        decided_tax_status: payload.taxStatus,
+        decided_tax_range_min:
+          payload.taxStatus === 'RANGE' ? payload.taxRangeMin ?? null : null,
+        decided_tax_range_max:
+          payload.taxStatus === 'RANGE' ? payload.taxRangeMax ?? null : null,
+        decided_tax_source: payload.taxSource,
+        decided_mitrs_fee: payload.mitrsStatus === 'CONFIRMED' ? payload.mitrsFee : 0,
+        decided_mitrs_status: payload.mitrsStatus,
+        decided_mitrs_range_min:
+          payload.mitrsStatus === 'RANGE' ? payload.mitrsRangeMin ?? null : null,
+        decided_mitrs_range_max:
+          payload.mitrsStatus === 'RANGE' ? payload.mitrsRangeMax ?? null : null,
+        decided_mitrs_source: payload.mitrsSource,
+        fee_variance_reason: payload.varianceReason,
         return_origin: null,
       },
     };
-    handleUpdateEngagement(updated);
+    const breakdown = getConfirmedFeeBreakdown(updated);
+    const feeNarrative = breakdown.items
+      .map((item) => `${item.label} at ${item.displayText}`)
+      .join(', ');
 
-    // Notify team + Audit Admin ONLY if Audit department
-    const auditAdmins =
+    handleUpdateEngagement(updated);
+    setApproverBaselines((prev) => {
+      const next = { ...prev };
+      delete next[`${eng.engagement_id}:PENDING_LEVEL_2`];
+      return next;
+    });
+
+    if (pendingAmendments.length > 0) {
+      appendAuditLog({
+        actorId: currentUser.id,
+        actorName: currentUser.name,
+        actorRole: currentUser.roles.join(', '),
+        action: 'APPROVER_AMENDMENTS_SAVED',
+        entityType: 'ENGAGEMENT',
+        entityId: eng.engagement_id,
+        clientName: eng.client_info.client_name,
+        summary: `Level 2 Partner amended ${pendingAmendments.length} field(s) prior to approval: ${pendingAmendments
+          .map((e) => `${e.field_label} (${e.old_value} → ${e.new_value})`)
+          .join('; ')}`,
+      });
+    }
+
+    const l2Entity = getDepartmentFirmEntity(eng.department);
+    const auditTeamRecipientIds =
       eng.department === 'AUDIT'
-        ? roster.filter((s) => s.roles.includes('AUDIT_ADMIN') && s.is_active)
-        : [];
+        ? Array.from(
+            new Set([
+              ...eng.team_assignment.pic_ids,
+              ...(eng.team_assignment.first_reviewer_ids || []),
+              ...(eng.team_assignment.second_reviewer_ids || []),
+              ...(eng.team_assignment.manager_id ? [eng.team_assignment.manager_id] : []),
+            ])
+          )
+        : eng.team_assignment.pic_ids;
+
+    const auditTeamRecipientLabels =
+      eng.department === 'AUDIT'
+        ? Array.from(
+            new Set([
+              eng.team_assignment.lead_pic_name,
+              ...roster
+                .filter((s) => auditTeamRecipientIds.includes(s.id))
+                .map((s) => s.name),
+            ])
+          ).filter(Boolean)
+        : [eng.team_assignment.lead_pic_name];
 
     pushNotification({
       engagement_id: eng.engagement_id,
       client_name: eng.client_info.client_name,
       department: eng.department,
       trigger_event: 'APPROVED_BY_LEVEL_2',
-      recipient_ids: eng.team_assignment.pic_ids,
-      recipient_labels: [eng.team_assignment.lead_pic_name],
-      title: `Level 2 Approved (Finalized) — ${eng.client_info.client_name}`,
-      message: `${currentUser.name} finalized CY Fee at ${formatRM(cyFee)} and MBRS Fee at ${formatRM(
-        mbrsFee
-      )}.`,
+      recipient_ids: auditTeamRecipientIds,
+      recipient_labels: auditTeamRecipientLabels,
+      title: `[${l2Entity.displayWithReg}] Level 2 Approved (Finalized) — ${eng.client_info.client_name}`,
+      message:
+        eng.department === 'AUDIT'
+          ? `${currentUser.name} finalized ${feeNarrative} under ${l2Entity.displayWithReg}. The Proposed Audit Fee Letter (.docx & .pdf) and Mark Work Completed controls are now unlocked for the Audit Engagement Team.`
+          : `${currentUser.name} finalized ${feeNarrative} under ${l2Entity.displayWithReg}.`,
       details: [
-        { label: 'CY Fee', value: formatRM(cyFee) },
-        { label: 'MBRS Fee', value: formatRM(mbrsFee) },
+        { label: 'Entity', value: l2Entity.displayWithReg },
+        ...breakdown.items.map((item) => ({ label: item.label, value: item.displayText })),
+        { label: 'Total Confirmed', value: formatRM(breakdown.totalConfirmed) },
       ],
     });
-
-    if (eng.department === 'AUDIT' && auditAdmins.length > 0) {
-      pushNotification({
-        engagement_id: eng.engagement_id,
-        client_name: eng.client_info.client_name,
-        department: 'AUDIT',
-        trigger_event: 'AUDIT_ADMIN_HANDOVER',
-        recipient_ids: auditAdmins.map((a) => a.id),
-        recipient_labels: auditAdmins.map((a) => `${a.name} (Audit Admin)`),
-        title: `Audit Admin Handover Unlocked — ${eng.client_info.client_name}`,
-        message: `Partner finalized CY Fee (${formatRM(cyFee)}) + MBRS (${formatRM(
-          mbrsFee
-        )}). Download .docx fee letter and mark Work Completed.`,
-        details: [
-          { label: 'CY Audit Fee', value: formatRM(cyFee) },
-          { label: 'MBRS Fee', value: formatRM(mbrsFee) },
-        ],
-      });
-    }
 
     appendAuditLog({
       actorId: currentUser.id,
@@ -802,16 +1223,28 @@ export function App() {
       entityType: 'ENGAGEMENT',
       entityId: eng.engagement_id,
       clientName: eng.client_info.client_name,
-      summary: `Level 2 finalized ${eng.engagement_id} · CY Fee ${formatRM(cyFee)} · MBRS ${formatRM(mbrsFee)}`,
+      summary: `Level 2 finalized ${getEngagementJobReference(eng)} · ${breakdown.items
+        .map((item) => `${item.label} ${item.displayText}`)
+        .join(' · ')} · Total ${formatRM(breakdown.totalConfirmed)}`,
     });
     showToast(`Finalized Level 2 Approval for ${eng.client_info.client_name}.`);
   };
 
-  const handleLevel2Return = (eng: AuditEngagement, note: string) => {
+  const handleLevel2Return = (
+    eng: AuditEngagement,
+    note: string,
+    pendingAmendments: ApproverAmendmentEntry[] = []
+  ) => {
+    const now = new Date().toISOString();
+    const mergedAmendments =
+      pendingAmendments.length > 0
+        ? [...(eng.amendment_history || []), ...pendingAmendments]
+        : eng.amendment_history;
     const updated: AuditEngagement = {
       ...eng,
       status: 'RETURNED_BY_LEVEL_2',
-      updated_at: new Date().toISOString(),
+      updated_at: now,
+      amendment_history: mergedAmendments,
       approvals: {
         ...eng.approvals,
         return_origin: 'LEVEL_2',
@@ -820,7 +1253,28 @@ export function App() {
       },
     };
     handleUpdateEngagement(updated);
+    setApproverBaselines((prev) => {
+      const next = { ...prev };
+      delete next[`${eng.engagement_id}:PENDING_LEVEL_2`];
+      return next;
+    });
 
+    if (pendingAmendments.length > 0) {
+      appendAuditLog({
+        actorId: currentUser.id,
+        actorName: currentUser.name,
+        actorRole: currentUser.roles.join(', '),
+        action: 'APPROVER_AMENDMENTS_SAVED',
+        entityType: 'ENGAGEMENT',
+        entityId: eng.engagement_id,
+        clientName: eng.client_info.client_name,
+        summary: `Level 2 Partner amended ${pendingAmendments.length} field(s) prior to return: ${pendingAmendments
+          .map((e) => `${e.field_label} (${e.old_value} → ${e.new_value})`)
+          .join('; ')}`,
+      });
+    }
+
+    const retL2Entity = getDepartmentFirmEntity(eng.department);
     pushNotification({
       engagement_id: eng.engagement_id,
       client_name: eng.client_info.client_name,
@@ -828,9 +1282,12 @@ export function App() {
       trigger_event: 'RETURNED_BY_LEVEL_2',
       recipient_ids: eng.team_assignment.pic_ids,
       recipient_labels: [eng.team_assignment.lead_pic_name],
-      title: `Returned by Level 2 Partner — ${eng.client_info.client_name}`,
+      title: `[${retL2Entity.displayWithReg}] Returned by Level 2 Partner — ${eng.client_info.client_name}`,
       message: `${currentUser.name} returned the job: "${note}". Resubmission routes directly back to Partner (Level 2).`,
-      details: [{ label: 'Resubmit Path', value: 'Direct to Partner (Level 2)' }],
+      details: [
+        { label: 'Entity', value: retL2Entity.displayWithReg },
+        { label: 'Resubmit Path', value: 'Direct to Partner (Level 2)' },
+      ],
     });
 
     appendAuditLog({
@@ -841,7 +1298,7 @@ export function App() {
       entityType: 'ENGAGEMENT',
       entityId: eng.engagement_id,
       clientName: eng.client_info.client_name,
-      summary: `Returned ${eng.engagement_id} from Level 2: ${note}`,
+      summary: `Returned ${getEngagementJobReference(eng)} from Level 2: ${note}`,
     });
     showToast(`Returned ${eng.client_info.client_name} from Level 2 (resubmission goes directly to Partner).`);
   };
@@ -895,22 +1352,25 @@ export function App() {
     showToast(`Updated milestone ${milestoneKey} (${tier}).`);
   };
 
-  const handleDeleteEngagement = async (engagementId: string): Promise<void> => {
-    const eng = engagements.find((e) => e.engagement_id === engagementId);
-    if (!eng) return;
-    if (!canDeleteEngagement(currentUser.roles, eng.status)) {
-      showToast('Permission denied: Only Partner can delete approved engagements.');
-      return;
-    }
+  const isCurrentPartnerPasswordConfigured = Boolean(
+    partnerEnvConfigured ||
+      currentUser.password_hash ||
+      serverClaimedPartnerIds.includes(currentUser.id)
+  );
 
-    const clientName = eng.client_info.client_name || engagementId;
+  const handleClaimPartnerPassword = async (
+    newPassword: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!hasAnyRole(currentUser, ['PARTNER'])) {
+      return { ok: false, error: 'Only a Partner can configure a Partner authorization password.' };
+    }
     const latestPrevHash =
       auditLogs.length > 0 ? auditLogs[auditLogs.length - 1].hash : GENESIS_AUDIT_HASH;
 
     let serverLog: AuditLogEntry | null = null;
     try {
-      const res = await fetch(`/api/engagements/${encodeURIComponent(engagementId)}`, {
-        method: 'DELETE',
+      const res = await fetch('/api/auth/partner-password/claim', {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           currentUser: {
@@ -919,25 +1379,35 @@ export function App() {
             role: currentUser.roles[0],
             roles: currentUser.roles,
           },
-          engagement: {
-            id: eng.engagement_id,
-            clientName,
-            proposedFee: eng.approvals.decided_cy_audit_fee ?? eng.prior_fees.py_audit_fee,
-            status: eng.status,
-          },
+          password: newPassword,
           prevHash: latestPrevHash,
         }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        serverLog = data.auditLog ?? null;
+      const data = await res.json();
+      if (!res.ok) {
+        return { ok: false, error: data?.error || 'Unable to configure Partner password.' };
       }
+      serverLog = data?.auditLog ?? null;
     } catch {
-      // Local immutable fallback
+      return { ok: false, error: 'Server unreachable while configuring Partner password.' };
     }
 
-    setEngagements((prev) => prev.filter((e) => e.engagement_id !== engagementId));
-    if (selectedEngagementId === engagementId) setSelectedEngagementId(null);
+    const salt = generateSalt();
+    const hash = await hashPassword(newPassword, salt);
+    const updatedUser: StaffMember = {
+      ...currentUser,
+      password_salt: salt,
+      password_hash: hash,
+      must_change_password: false,
+      failed_login_attempts: 0,
+    };
+    const nextRoster = roster.map((s) => (s.id === currentUser.id ? updatedUser : s));
+    setRoster(nextRoster);
+    saveDepartmentRoster(nextRoster);
+    setCurrentUser(updatedUser);
+    setServerClaimedPartnerIds((prev) =>
+      prev.includes(currentUser.id) ? prev : [...prev, currentUser.id]
+    );
 
     setAuditLogs((prev) => {
       const currentPrev = prev.length > 0 ? prev[prev.length - 1].hash : GENESIS_AUDIT_HASH;
@@ -951,22 +1421,628 @@ export function App() {
             actorId: currentUser.id,
             actorName: currentUser.name,
             actorRole: currentUser.roles.join(', '),
-            action: 'DANGER_ZONE_ENGAGEMENT_DELETED',
-            entityType: 'ENGAGEMENT',
-            entityId: eng.engagement_id,
-            clientName,
-            summary: `Permanently deleted engagement "${clientName}" via Danger Zone`,
+            action: 'PARTNER_PASSWORD_CONFIGURED',
+            entityType: 'SYSTEM',
+            entityId: currentUser.id,
+            clientName: 'Security Governance',
+            summary: `Partner ${currentUser.name} configured their Partner authorization password for Danger Zone controls`,
           },
           currentPrev
         ),
       ];
     });
-    showToast(`Deleted engagement ${engagementId}.`);
+
+    showToast(`Partner password configured for ${currentUser.name}. Re-enter it to authorize.`);
+    return { ok: true };
   };
 
-  const handleResetBudgetHours = async (engagementId: string): Promise<void> => {
+  const recordPartnerAuthFailure = (
+    actionLabel: string,
+    eng: AuditEngagement,
+    serverFailedAttempts?: number,
+    serverLocked?: boolean
+  ) => {
+    const nextAttempts = Math.max(
+      (currentUser.failed_login_attempts || 0) + 1,
+      Number(serverFailedAttempts) || 0
+    );
+    const shouldLock = Boolean(serverLocked || nextAttempts >= 5);
+    const updatedUser: StaffMember = {
+      ...currentUser,
+      failed_login_attempts: nextAttempts,
+      is_locked: shouldLock,
+      account_status: shouldLock ? 'LOCKED' : currentUser.account_status,
+    };
+    const nextRoster = roster.map((s) => (s.id === currentUser.id ? updatedUser : s));
+    setRoster(nextRoster);
+    saveDepartmentRoster(nextRoster);
+    setCurrentUser(updatedUser);
+
+    appendAuditLog({
+      actorId: currentUser.id,
+      actorName: currentUser.name,
+      actorRole: currentUser.roles.join(', '),
+      action: shouldLock ? 'USER_LOCKED_OUT' : 'PARTNER_AUTH_FAILED',
+      entityType: 'ENGAGEMENT',
+      entityId: eng.engagement_id,
+      clientName: eng.client_info.client_name || eng.engagement_id,
+      summary: shouldLock
+        ? `Partner ${currentUser.name} LOCKED (5/5 failed attempts) during ${actionLabel} on "${eng.client_info.client_name || eng.engagement_id}"`
+        : `Invalid Partner Password (${nextAttempts}/5) during ${actionLabel} on "${eng.client_info.client_name || eng.engagement_id}"`,
+      metadata: {
+        attemptedAction: actionLabel,
+        failedAttempts: nextAttempts,
+        locked: shouldLock,
+      },
+    });
+  };
+
+  const clearPartnerAuthFailures = () => {
+    if ((currentUser.failed_login_attempts || 0) === 0) return;
+    const updatedUser: StaffMember = {
+      ...currentUser,
+      failed_login_attempts: 0,
+    };
+    const nextRoster = roster.map((s) => (s.id === currentUser.id ? updatedUser : s));
+    setRoster(nextRoster);
+    saveDepartmentRoster(nextRoster);
+    setCurrentUser(updatedUser);
+  };
+
+  const handleDeleteEngagement = async (
+    engagementId: string,
+    reason?: string,
+    partnerPassword?: string
+  ): Promise<{ ok: boolean; error?: string }> => {
     const eng = engagements.find((e) => e.engagement_id === engagementId);
-    if (!eng || !canAccessDangerZone(currentUser.roles)) return;
+    if (!eng) return { ok: false, error: 'Engagement not found.' };
+
+    const access = evaluateEngagementAccess(currentUser, eng);
+    const isDraft = eng.status === 'DRAFT';
+    const trimmedReason = (reason || '').trim();
+
+    if (isDraft) {
+      if (!access.canDeleteDraft) {
+        const msg = 'Permission denied: Only the creating Executor / Submitter can delete this Draft.';
+        showToast(msg);
+        return { ok: false, error: msg };
+      }
+    } else {
+      if (!access.canPartnerDeleteSubmitted) {
+        const msg = 'Permission denied: Post-submission deletion is restricted exclusively to Partners.';
+        showToast(msg);
+        return { ok: false, error: msg };
+      }
+      if (currentUser.is_locked) {
+        return {
+          ok: false,
+          error: 'Partner account is LOCKED (5/5 failed attempts). Contact System Admin to unlock.',
+        };
+      }
+      if (!trimmedReason) {
+        return {
+          ok: false,
+          error: 'A mandatory Deletion Reason is required before a Partner can delete a submitted record.',
+        };
+      }
+      if (!partnerPassword) {
+        return { ok: false, error: 'Partner Password is required to authorize deletion.' };
+      }
+    }
+
+    const clientName = eng.client_info.client_name?.trim() || 'Untitled New Engagement';
+    const jobRef = getEngagementJobReference(eng);
+    const deletedAt = new Date().toISOString();
+    const latestPrevHash =
+      auditLogs.length > 0 ? auditLogs[auditLogs.length - 1].hash : GENESIS_AUDIT_HASH;
+
+    const linkedEntries = timeEntries.filter((t) => t.engagement_id === engagementId);
+    const linkedNotifications = notifications.filter((n) => n.engagement_id === engagementId);
+    const totalActualHours =
+      Math.round(linkedEntries.reduce((sum, e) => sum + e.hours, 0) * 10) / 10;
+    const totalActualCostRm = Math.round(linkedEntries.reduce((sum, e) => sum + e.cost_rm, 0));
+    const proposedFee = eng.approvals.decided_cy_audit_fee ?? eng.prior_fees.py_audit_fee ?? null;
+
+    // For submitted engagements deleted by a Partner, build a complete soft-delete backup snapshot
+    const backupSnapshot: DeletedSubmissionBackup | null = !isDraft
+      ? {
+          backup_id: `BKP-${Date.now().toString(36).toUpperCase()}`,
+          engagement_id: eng.engagement_id,
+          job_ref: jobRef,
+          client_name: clientName,
+          department: eng.department,
+          previous_status: eng.status,
+          deleted_by_id: currentUser.id,
+          deleted_by_name: currentUser.name,
+          deleted_by_role: currentUser.roles.join(', '),
+          deletion_reason: trimmedReason,
+          deleted_at: deletedAt,
+          proposed_fee: proposedFee,
+          total_actual_hours: totalActualHours,
+          total_actual_cost_rm: totalActualCostRm,
+          engagement_snapshot: eng,
+          time_entries_snapshot: linkedEntries,
+          notifications_snapshot: linkedNotifications,
+        }
+      : null;
+
+    let serverLog: AuditLogEntry | null = null;
+    try {
+      const res = await fetch(`/api/engagements/${encodeURIComponent(engagementId)}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          currentUser: {
+            id: currentUser.id,
+            name: currentUser.name,
+            role: currentUser.roles[0],
+            roles: currentUser.roles,
+            failed_login_attempts: currentUser.failed_login_attempts,
+            is_locked: currentUser.is_locked,
+          },
+          engagement: {
+            id: eng.engagement_id,
+            jobRef,
+            clientName,
+            createdById: eng.created_by_id,
+            submittedById: eng.approvals.submitted_by_id,
+            proposedFee,
+            status: eng.status,
+          },
+          backupSnapshot: backupSnapshot ?? undefined,
+          reason: trimmedReason || undefined,
+          partnerPassword: !isDraft ? partnerPassword : undefined,
+          partnerAuthProof:
+            !isDraft && currentUser.password_salt && currentUser.password_hash
+              ? { salt: currentUser.password_salt, hash: currentUser.password_hash }
+              : undefined,
+          prevHash: latestPrevHash,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        if (!isDraft && (res.status === 403 || res.status === 423)) {
+          recordPartnerAuthFailure(
+            'Delete Submitted Engagement',
+            eng,
+            data?.failedAttempts,
+            data?.locked
+          );
+        }
+        return { ok: false, error: data?.error || 'Invalid Partner Password' };
+      }
+      serverLog = data?.auditLog ?? null;
+    } catch {
+      if (!isDraft) {
+        return {
+          ok: false,
+          error: 'Unable to verify Partner Password with the server. Deletion blocked.',
+        };
+      }
+    }
+
+    if (!isDraft) {
+      clearPartnerAuthFailures();
+    }
+
+    if (backupSnapshot) {
+      setDeletedBackups((prev) => [backupSnapshot, ...prev]);
+    }
+
+    setEngagements((prev) => prev.filter((e) => e.engagement_id !== engagementId));
+    setTimeEntries((prev) => prev.filter((t) => t.engagement_id !== engagementId));
+    setNotifications((prev) => prev.filter((n) => n.engagement_id !== engagementId));
+    if (selectedEngagementId === engagementId) setSelectedEngagementId(null);
+
+    setAuditLogs((prev) => {
+      const currentPrev = prev.length > 0 ? prev[prev.length - 1].hash : GENESIS_AUDIT_HASH;
+      if (serverLog && serverLog.hash && serverLog.prevHash === currentPrev) {
+        return [...prev, serverLog];
+      }
+      if (isDraft) {
+        return [
+          ...prev,
+          createChainedAuditLog(
+            {
+              actorId: currentUser.id,
+              actorName: currentUser.name,
+              actorRole: currentUser.roles.join(', '),
+              action: 'DRAFT_ENGAGEMENT_DELETED',
+              entityType: 'ENGAGEMENT',
+              entityId: eng.engagement_id,
+              clientName,
+              summary: `${currentUser.name} deleted Draft engagement "${clientName}" (${jobRef}) and all unsaved time entries`,
+              metadata: {
+                clientName,
+                jobRef,
+                deletedAt,
+                previousStatus: eng.status,
+              },
+            },
+            currentPrev
+          ),
+        ];
+      }
+      return [
+        ...prev,
+        createChainedAuditLog(
+          {
+            actorId: currentUser.id,
+            actorName: currentUser.name,
+            actorRole: currentUser.roles.join(', '),
+            action: 'PARTNER_SUBMISSION_DELETED',
+            entityType: 'ENGAGEMENT',
+            entityId: eng.engagement_id,
+            clientName,
+            summary: `Partner ${currentUser.name} soft-deleted submitted engagement "${clientName}" (${jobRef}) to System Admin Backup Archive (${backupSnapshot?.backup_id || ''}) (Partner Password Verified) — Reason: ${trimmedReason}`,
+            metadata: {
+              backupId: backupSnapshot?.backup_id,
+              clientName,
+              jobRef,
+              partnerName: currentUser.name,
+              reason: trimmedReason,
+              deletedAt,
+              partnerPasswordVerified: true,
+              deletedEngagementSnapshot: {
+                clientName,
+                jobRef,
+                proposedFee,
+                status: eng.status,
+              },
+            },
+          },
+          currentPrev
+        ),
+      ];
+    });
+
+    showToast(
+      isDraft
+        ? `Deleted draft "${clientName}" (${jobRef}) and linked time entries.`
+        : `Partner password verified — soft-deleted "${clientName}" (${jobRef}) to Backup Archive.`
+    );
+    return { ok: true };
+  };
+
+  const handleRestoreDeletedBackup = async (backupId: string): Promise<void> => {
+    if (!canManageDeletedBackups(currentUser.roles)) {
+      showToast('Permission denied: Only System Admins can restore deleted submissions.');
+      return;
+    }
+    const backup = deletedBackups.find((b) => b.backup_id === backupId);
+    if (!backup) return;
+
+    const latestPrevHash =
+      auditLogs.length > 0 ? auditLogs[auditLogs.length - 1].hash : GENESIS_AUDIT_HASH;
+
+    let serverLog: AuditLogEntry | null = null;
+    try {
+      const res = await fetch(
+        `/api/deleted-backups/${encodeURIComponent(backupId)}/restore`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            currentUser: {
+              id: currentUser.id,
+              name: currentUser.name,
+              role: currentUser.roles[0],
+              roles: currentUser.roles,
+            },
+            backupSummary: {
+              clientName: backup.client_name,
+              jobRef: backup.job_ref,
+              engagementId: backup.engagement_id,
+              previousStatus: backup.previous_status,
+            },
+            prevHash: latestPrevHash,
+          }),
+        }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        serverLog = data.auditLog ?? null;
+      }
+    } catch {
+      // Local immutable fallback
+    }
+
+    const restoredEngagement: AuditEngagement = {
+      ...backup.engagement_snapshot,
+      status: backup.previous_status,
+      updated_at: new Date().toISOString(),
+    };
+
+    setEngagements((prev) => [
+      restoredEngagement,
+      ...prev.filter((e) => e.engagement_id !== restoredEngagement.engagement_id),
+    ]);
+    if (backup.time_entries_snapshot.length > 0) {
+      setTimeEntries((prev) => {
+        const existingIds = new Set(prev.map((t) => t.id));
+        const toAdd = backup.time_entries_snapshot.filter((t) => !existingIds.has(t.id));
+        return [...toAdd, ...prev];
+      });
+    }
+    if (backup.notifications_snapshot && backup.notifications_snapshot.length > 0) {
+      setNotifications((prev) => {
+        const existingIds = new Set(prev.map((n) => n.id));
+        const toAdd = (backup.notifications_snapshot || []).filter(
+          (n) => !existingIds.has(n.id)
+        );
+        return [...toAdd, ...prev];
+      });
+    }
+    setDeletedBackups((prev) => prev.filter((b) => b.backup_id !== backupId));
+
+    setAuditLogs((prev) => {
+      const currentPrev = prev.length > 0 ? prev[prev.length - 1].hash : GENESIS_AUDIT_HASH;
+      if (serverLog && serverLog.hash && serverLog.prevHash === currentPrev) {
+        return [...prev, serverLog];
+      }
+      return [
+        ...prev,
+        createChainedAuditLog(
+          {
+            actorId: currentUser.id,
+            actorName: currentUser.name,
+            actorRole: currentUser.roles.join(', '),
+            action: 'SUBMISSION_RESTORED_FROM_BACKUP',
+            entityType: 'ENGAGEMENT',
+            entityId: backup.engagement_id,
+            clientName: backup.client_name,
+            summary: `System Admin ${currentUser.name} restored "${backup.client_name}" (${backup.job_ref}) from Backup Archive (${backupId}) to status ${backup.previous_status}`,
+            metadata: {
+              backupId,
+              jobRef: backup.job_ref,
+              clientName: backup.client_name,
+              restoredStatus: backup.previous_status,
+              restoredAt: new Date().toISOString(),
+            },
+          },
+          currentPrev
+        ),
+      ];
+    });
+
+    showToast(
+      `Restored "${backup.client_name}" (${backup.job_ref}) to active list at status ${backup.previous_status}.`
+    );
+  };
+
+  const handleRequestPurgeOtp = async (
+    backupId: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!canManageDeletedBackups(currentUser.roles)) {
+      return { ok: false, error: 'Only System Admins can authorize permanent purge.' };
+    }
+    const backup = deletedBackups.find((b) => b.backup_id === backupId);
+    if (!backup) {
+      return { ok: false, error: 'Backup record not found.' };
+    }
+
+    try {
+      const res = await fetch(
+        `/api/deleted-backups/${encodeURIComponent(backupId)}/request-purge-otp`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            currentUser: {
+              id: currentUser.id,
+              name: currentUser.name,
+              role: currentUser.roles[0],
+              roles: currentUser.roles,
+            },
+          }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        return { ok: false, error: data?.error || 'Could not generate 2FA code.' };
+      }
+
+      const otp = String(data.outboxOtpCode || '');
+      pushNotification({
+        engagement_id: backup.engagement_id,
+        client_name: backup.client_name,
+        department: backup.department,
+        trigger_event: 'SECURITY_2FA_CODE',
+        recipient_ids: [currentUser.id],
+        recipient_emails: [currentUser.email],
+        recipient_labels: [`${currentUser.name} (System Admin)`],
+        title: `2FA Purge Verification Code — ${backup.client_name} (${backup.job_ref})`,
+        message: `Use verification code ${otp} to authorize permanent purge of Backup ${backup.backup_id}. Valid for 5 minutes.`,
+        details: [
+          { label: 'Backup ID', value: backup.backup_id },
+          { label: 'Job Ref', value: backup.job_ref },
+          { label: '2FA Purge OTP', value: otp },
+        ],
+      });
+      showToast('2FA purge verification code sent to your Email Outbox (valid 5 min).');
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error while requesting 2FA verification code.' };
+    }
+  };
+
+  const handlePurgeDeletedBackup = async (
+    backupId: string,
+    otpCode: string,
+    retentionNote: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!canManageDeletedBackups(currentUser.roles)) {
+      return { ok: false, error: 'Only System Admins can permanently purge archived backups.' };
+    }
+    const backup = deletedBackups.find((b) => b.backup_id === backupId);
+    if (!backup) {
+      return { ok: false, error: 'Backup record not found.' };
+    }
+
+    const latestPrevHash =
+      auditLogs.length > 0 ? auditLogs[auditLogs.length - 1].hash : GENESIS_AUDIT_HASH;
+
+    let serverLog: AuditLogEntry | null = null;
+    try {
+      const res = await fetch(
+        `/api/deleted-backups/${encodeURIComponent(backupId)}/purge`,
+        {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            currentUser: {
+              id: currentUser.id,
+              name: currentUser.name,
+              role: currentUser.roles[0],
+              roles: currentUser.roles,
+            },
+            otpCode,
+            retentionNote,
+            backupSummary: {
+              clientName: backup.client_name,
+              jobRef: backup.job_ref,
+              engagementId: backup.engagement_id,
+              deletionReason: backup.deletion_reason,
+            },
+            prevHash: latestPrevHash,
+          }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        return { ok: false, error: data?.error || '2FA verification failed.' };
+      }
+      serverLog = data.auditLog ?? null;
+    } catch {
+      return { ok: false, error: 'Server verification failed. Backup was not purged.' };
+    }
+
+    setDeletedBackups((prev) => prev.filter((b) => b.backup_id !== backupId));
+
+    setAuditLogs((prev) => {
+      const currentPrev = prev.length > 0 ? prev[prev.length - 1].hash : GENESIS_AUDIT_HASH;
+      if (serverLog && serverLog.hash && serverLog.prevHash === currentPrev) {
+        return [...prev, serverLog];
+      }
+      return [
+        ...prev,
+        createChainedAuditLog(
+          {
+            actorId: currentUser.id,
+            actorName: currentUser.name,
+            actorRole: currentUser.roles.join(', '),
+            action: 'DELETED_BACKUP_PERMANENTLY_PURGED',
+            entityType: 'ENGAGEMENT',
+            entityId: backup.engagement_id,
+            clientName: backup.client_name,
+            summary: `System Admin ${currentUser.name} permanently purged backup "${backup.client_name}" (${backup.job_ref}, ${backupId}) after 2FA & retention review — Note: ${retentionNote}`,
+            metadata: {
+              backupId,
+              jobRef: backup.job_ref,
+              clientName: backup.client_name,
+              retentionNote,
+              originalPartnerReason: backup.deletion_reason,
+              purgedAt: new Date().toISOString(),
+              verified2FA: true,
+            },
+          },
+          currentPrev
+        ),
+      ];
+    });
+
+    showToast(
+      `Permanently purged backup "${backup.client_name}" (${backup.job_ref}) — logged in Immutable Audit Trail.`
+    );
+    return { ok: true };
+  };
+
+  const handleResetBudgetHours = async (
+    engagementId: string,
+    reason: string,
+    partnerPassword?: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const eng = engagements.find((e) => e.engagement_id === engagementId);
+    if (!eng || !canAccessDangerZone(currentUser.roles)) {
+      return { ok: false, error: 'Permission denied: Only Partner or System Admin can reset hours.' };
+    }
+
+    const trimmedReason = reason.trim();
+    if (!trimmedReason) {
+      return { ok: false, error: 'A mandatory Reason for Resetting Hours is required.' };
+    }
+
+    const isPartnerActor = hasAnyRole(currentUser, ['PARTNER']);
+    if (isPartnerActor) {
+      if (currentUser.is_locked) {
+        return {
+          ok: false,
+          error: 'Partner account is LOCKED (5/5 failed attempts). Contact System Admin to unlock.',
+        };
+      }
+      if (!partnerPassword) {
+        return { ok: false, error: 'Partner Password is required to reset section hours.' };
+      }
+    }
+
+    const latestPrevHash =
+      auditLogs.length > 0 ? auditLogs[auditLogs.length - 1].hash : GENESIS_AUDIT_HASH;
+    const clientName = eng.client_info.client_name?.trim() || eng.engagement_id;
+
+    let serverLog: AuditLogEntry | null = null;
+    try {
+      const res = await fetch(
+        `/api/engagements/${encodeURIComponent(engagementId)}/reset-hours`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            currentUser: {
+              id: currentUser.id,
+              name: currentUser.name,
+              role: currentUser.roles[0],
+              roles: currentUser.roles,
+              failed_login_attempts: currentUser.failed_login_attempts,
+              is_locked: currentUser.is_locked,
+            },
+            engagement: {
+              id: eng.engagement_id,
+              clientName,
+              status: eng.status,
+            },
+            reason: trimmedReason,
+            partnerPassword: isPartnerActor ? partnerPassword : undefined,
+            partnerAuthProof:
+              isPartnerActor && currentUser.password_salt && currentUser.password_hash
+                ? { salt: currentUser.password_salt, hash: currentUser.password_hash }
+                : undefined,
+            prevHash: latestPrevHash,
+          }),
+        }
+      );
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        if (isPartnerActor && (res.status === 403 || res.status === 423)) {
+          recordPartnerAuthFailure(
+            'Reset Planned Section Hours',
+            eng,
+            data?.failedAttempts,
+            data?.locked
+          );
+        }
+        return { ok: false, error: data?.error || 'Invalid Partner Password' };
+      }
+      serverLog = data?.auditLog ?? null;
+    } catch {
+      return {
+        ok: false,
+        error: 'Unable to verify authorization with the server. Reset blocked.',
+      };
+    }
+
+    if (isPartnerActor) {
+      clearPartnerAuthFailures();
+    }
 
     const resetSections = eng.time_budget.sections.map((s) => ({ ...s, planned_hours: 0 }));
     handleUpdateEngagement({
@@ -985,21 +2061,69 @@ export function App() {
         partner_approved: false,
         partner_approved_at: '',
         decided_cy_audit_fee: null,
+        decided_cy_audit_status: undefined,
+        decided_cy_audit_range_min: null,
+        decided_cy_audit_range_max: null,
+        decided_cy_audit_source: undefined,
+        decided_cy_compilation_fee: null,
+        decided_cy_compilation_status: undefined,
+        decided_cy_compilation_range_min: null,
+        decided_cy_compilation_range_max: null,
+        decided_cy_compilation_source: undefined,
         decided_mbrs_fee: null,
+        decided_mbrs_status: undefined,
+        decided_mbrs_range_min: null,
+        decided_mbrs_range_max: null,
+        decided_mbrs_source: undefined,
+        decided_tax_fee: null,
+        decided_tax_status: undefined,
+        decided_tax_range_min: null,
+        decided_tax_range_max: null,
+        decided_tax_source: undefined,
+        decided_mitrs_fee: null,
+        decided_mitrs_status: undefined,
+        decided_mitrs_range_min: null,
+        decided_mitrs_range_max: null,
+        decided_mitrs_source: undefined,
       },
     });
 
-    appendAuditLog({
-      actorId: currentUser.id,
-      actorName: currentUser.name,
-      actorRole: currentUser.roles.join(', '),
-      action: 'DANGER_ZONE_HOURS_RESET',
-      entityType: 'ENGAGEMENT',
-      entityId: engagementId,
-      clientName: eng.client_info.client_name,
-      summary: `Reset planned section hours and reverted "${eng.client_info.client_name}" to Draft`,
+    setAuditLogs((prev) => {
+      const currentPrev = prev.length > 0 ? prev[prev.length - 1].hash : GENESIS_AUDIT_HASH;
+      if (serverLog && serverLog.hash && serverLog.prevHash === currentPrev) {
+        return [...prev, serverLog];
+      }
+      return [
+        ...prev,
+        createChainedAuditLog(
+          {
+            actorId: currentUser.id,
+            actorName: currentUser.name,
+            actorRole: currentUser.roles.join(', '),
+            action: 'DANGER_ZONE_HOURS_RESET',
+            entityType: 'ENGAGEMENT',
+            entityId: engagementId,
+            clientName,
+            summary: `Reset all planned section hours and reverted "${clientName}" to Draft via Danger Zone${
+              isPartnerActor ? ' (Partner Password Verified)' : ''
+            } — Reason: ${trimmedReason}`,
+            metadata: {
+              previousStatus: eng.status,
+              reason: trimmedReason,
+              partnerPasswordVerified: isPartnerActor,
+            },
+          },
+          currentPrev
+        ),
+      ];
     });
-    showToast(`Reset section hours for ${engagementId}.`);
+
+    showToast(
+      isPartnerActor
+        ? `Partner password verified — reset section hours for ${getEngagementJobReference(eng)}.`
+        : `Reset section hours for ${getEngagementJobReference(eng)}.`
+    );
+    return { ok: true };
   };
 
   const selectedEngagement = selectedEngagementId
@@ -1010,11 +2134,27 @@ export function App() {
       ? selectedEngagement
       : null;
 
+  useEffect(() => {
+    if (!selectedAllowed) return;
+    if (
+      selectedAllowed.status !== 'PENDING_LEVEL_1' &&
+      selectedAllowed.status !== 'PENDING_LEVEL_2'
+    ) {
+      return;
+    }
+    const key = `${selectedAllowed.engagement_id}:${selectedAllowed.status}`;
+    setApproverBaselines((prev) => {
+      if (prev[key]) return prev;
+      return {
+        ...prev,
+        [key]: structuredClone(selectedAllowed),
+      };
+    });
+  }, [selectedAllowed]);
+
   const modalEngagement = independenceModal
     ? engagements.find((e) => e.engagement_id === independenceModal.engagementId) ?? null
     : null;
-
-  const canViewHandover = hasAnyRole(currentUser, ['AUDIT_ADMIN', 'SYSTEM_ADMIN']);
 
   return (
     <div className="min-h-screen bg-[#EFE8DD] text-[#303841] flex flex-col">
@@ -1023,7 +2163,7 @@ export function App() {
         <div className="mx-auto max-w-7xl px-4 sm:px-6">
           <div className="flex h-14 items-center justify-between gap-4">
             {/* Brand + Desktop Nav */}
-            <div className="flex items-center gap-6">
+            <div className="flex items-center gap-4">
               <button
                 type="button"
                 onClick={() => {
@@ -1034,10 +2174,12 @@ export function App() {
               >
                 <span className="h-6 w-1.5 rounded-full bg-[#FF5722]" />
                 <div>
-                  <p className="text-sm font-bold tracking-tight whitespace-nowrap">
-                    Meridian Time Costs
+                  <p className="text-[13px] font-bold tracking-tight whitespace-nowrap">
+                    Ing Wang &amp; Co. (AF-1499) | TJW Group
                   </p>
-                  <p className="text-[10px] text-[#76ABAE] font-mono">SS V4 &amp; V5 · RPG 7</p>
+                  <p className="text-[10px] text-[#76ABAE] font-mono whitespace-nowrap">
+                    Time Cost &amp; Engagement System
+                  </p>
                 </div>
               </button>
 
@@ -1072,23 +2214,6 @@ export function App() {
                   <Clock className="h-3.5 w-3.5" />
                   Time Cost Ledger
                 </button>
-                {canViewHandover && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveNav('handover');
-                      setSelectedEngagementId(null);
-                    }}
-                    className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 whitespace-nowrap transition-colors ${
-                      activeNav === 'handover'
-                        ? 'bg-[#76ABAE] text-[#303841]'
-                        : 'text-[#EFE8DD]/85 hover:bg-white/10'
-                    }`}
-                  >
-                    <FileCheck2 className="h-3.5 w-3.5" />
-                    Audit Admin (.docx)
-                  </button>
-                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -1141,6 +2266,30 @@ export function App() {
                     </option>
                   ))}
                 </select>
+                {hasAnyRole(currentUser, ['PARTNER']) && (
+                  <span
+                    title={
+                      currentUser.is_locked
+                        ? 'Partner account locked after 5 failed attempts. Unlock via System Admin in Staff & Admin.'
+                        : isCurrentPartnerPasswordConfigured
+                        ? 'Partner password active. Required for Danger Zone Reset Hours & Delete Submission.'
+                        : 'Demo Partner: You will be prompted to set a Partner password on your first Reset Hours or Delete Submission action (or in Auth & 2FA).'
+                    }
+                    className={`hidden xl:inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap ${
+                      currentUser.is_locked
+                        ? 'bg-[#FF5722] text-white'
+                        : isCurrentPartnerPasswordConfigured
+                        ? 'bg-[#76ABAE]/25 text-[#76ABAE]'
+                        : 'bg-[#FF5722]/25 text-[#EFE8DD]'
+                    }`}
+                  >
+                    {currentUser.is_locked
+                      ? 'Partner Auth: LOCKED'
+                      : isCurrentPartnerPasswordConfigured
+                      ? 'Partner Auth: Active'
+                      : 'Demo Partner: Set Password on Action'}
+                  </span>
+                )}
               </div>
 
               <button
@@ -1222,19 +2371,6 @@ export function App() {
                 >
                   Time Cost Ledger
                 </button>
-                {canViewHandover && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveNav('handover');
-                      setSelectedEngagementId(null);
-                      setMobileMenuOpen(false);
-                    }}
-                    className="rounded bg-white/10 px-3 py-1.5 font-semibold"
-                  >
-                    Audit Admin (.docx)
-                  </button>
-                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -1285,12 +2421,21 @@ export function App() {
         {selectedAllowed ? (
           <EngagementWorkspace
             engagement={selectedAllowed}
+            approverBaseline={
+              selectedAllowed.status === 'PENDING_LEVEL_1' ||
+              selectedAllowed.status === 'PENDING_LEVEL_2'
+                ? approverBaselines[`${selectedAllowed.engagement_id}:${selectedAllowed.status}`] ||
+                  selectedAllowed
+                : undefined
+            }
             currentUser={currentUser}
             roster={roster}
             timeEntries={timeEntries}
             auditLogs={auditLogs}
             onBack={() => setSelectedEngagementId(null)}
             onUpdateEngagement={handleUpdateEngagement}
+            onSaveDraft={handleSaveDraft}
+            onSaveApproverAmendments={handleSaveApproverAmendments}
             onSubmitEngagement={handleSubmitEngagement}
             onLevel1Approve={handleLevel1Approve}
             onLevel1Return={handleLevel1Return}
@@ -1304,20 +2449,20 @@ export function App() {
               setSelectedEngagementId(null);
               setActiveNav('time_ledger');
             }}
-            onAuditAdminDocxDownload={(eng, filename) => {
+            onFeeLetterDownload={(eng, filename) => {
               appendAuditLog({
                 actorId: currentUser.id,
                 actorName: currentUser.name,
                 actorRole: currentUser.roles.join(', '),
-                action: 'AUDIT_ADMIN_DOCX_DOWNLOADED',
+                action: 'FEE_LETTER_DOWNLOADED',
                 entityType: 'ENGAGEMENT',
                 entityId: eng.engagement_id,
                 clientName: eng.client_info.client_name,
-                summary: `Downloaded Proposed Audit Fee Word letter (${filename})`,
+                summary: `Downloaded Proposed Audit Fee Letter (${filename})`,
               });
               showToast(`Generated ${filename}`);
             }}
-            onAuditAdminToggleCompleted={(eng, completed) => {
+            onToggleWorkCompleted={(eng, completed) => {
               handleUpdateEngagement({
                 ...eng,
                 approvals: {
@@ -1331,18 +2476,20 @@ export function App() {
                 actorId: currentUser.id,
                 actorName: currentUser.name,
                 actorRole: currentUser.roles.join(', '),
-                action: 'AUDIT_ADMIN_WORK_COMPLETED',
+                action: 'ENGAGEMENT_WORK_COMPLETED',
                 entityType: 'ENGAGEMENT',
                 entityId: eng.engagement_id,
                 clientName: eng.client_info.client_name,
-                summary: `Audit Admin marked "${eng.client_info.client_name}" as ${
+                summary: `${currentUser.name} marked "${eng.client_info.client_name}" as ${
                   completed ? 'Work Completed' : 'Pending Completion'
                 }`,
               });
               showToast(
-                completed ? 'Marked Audit Admin handover Work Completed.' : 'Reopened handover task.'
+                completed ? 'Marked engagement Work Completed.' : 'Reopened engagement completion status.'
               );
             }}
+            partnerPasswordConfigured={isCurrentPartnerPasswordConfigured}
+            onClaimPartnerPassword={handleClaimPartnerPassword}
             onDeleteEngagement={handleDeleteEngagement}
             onResetBudgetHours={handleResetBudgetHours}
           />
@@ -1372,60 +2519,13 @@ export function App() {
               setActiveNav('engagements');
             }}
           />
-        ) : activeNav === 'handover' ? (
-          <AuditAdminHandoverView
-            currentUser={currentUser}
-            engagements={engagements}
-            onDocxDownloaded={(eng, filename) => {
-              appendAuditLog({
-                actorId: currentUser.id,
-                actorName: currentUser.name,
-                actorRole: currentUser.roles.join(', '),
-                action: 'AUDIT_ADMIN_DOCX_DOWNLOADED',
-                entityType: 'ENGAGEMENT',
-                entityId: eng.engagement_id,
-                clientName: eng.client_info.client_name,
-                summary: `Audit Admin downloaded ${filename}`,
-              });
-              showToast(`Downloaded ${filename}`);
-            }}
-            onToggleWorkCompleted={(eng, completed) => {
-              handleUpdateEngagement({
-                ...eng,
-                approvals: {
-                  ...eng.approvals,
-                  audit_admin_work_completed: completed,
-                  audit_admin_completed_at: completed ? new Date().toISOString() : '',
-                  audit_admin_completed_by: completed ? currentUser.name : '',
-                },
-              });
-              appendAuditLog({
-                actorId: currentUser.id,
-                actorName: currentUser.name,
-                actorRole: currentUser.roles.join(', '),
-                action: 'AUDIT_ADMIN_WORK_COMPLETED',
-                entityType: 'ENGAGEMENT',
-                entityId: eng.engagement_id,
-                clientName: eng.client_info.client_name,
-                summary: `Audit Admin marked "${eng.client_info.client_name}" as ${
-                  completed ? 'Work Completed' : 'Pending Completion'
-                }`,
-              });
-              showToast(
-                completed ? 'Handover marked Work Completed.' : 'Reopened Audit Admin handover.'
-              );
-            }}
-            onOpenEngagement={(id) => {
-              setSelectedEngagementId(id);
-              setActiveNav('engagements');
-            }}
-          />
         ) : activeNav === 'rpg7' ? (
           <Rpg7ReferenceView />
         ) : activeNav === 'roster' ? (
           <RosterView
             currentUser={currentUser}
             auditLogs={auditLogs}
+            deletedBackups={deletedBackups}
             onRosterUpdated={(nextRoster, reason) => {
               setRoster(nextRoster);
               const refreshedSelf = nextRoster.find((s) => s.id === currentUser.id);
@@ -1457,6 +2557,21 @@ export function App() {
               );
               setRoster(unlocked);
               saveDepartmentRoster(unlocked);
+              fetch('/api/auth/partner-password/unlock', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  currentUser: {
+                    id: currentUser.id,
+                    name: currentUser.name,
+                    role: currentUser.roles[0],
+                    roles: currentUser.roles,
+                  },
+                  targetUserId: target.id,
+                }),
+              }).catch(() => {
+                // Local unlock already applied
+              });
               appendAuditLog({
                 actorId: currentUser.id,
                 actorName: currentUser.name,
@@ -1487,6 +2602,10 @@ export function App() {
               });
               showToast(`Password reset triggered for ${target.name} (2FA verified upon next reset).`);
             }}
+            onRestoreBackup={handleRestoreDeletedBackup}
+            onRequestPurgeOtp={handleRequestPurgeOtp}
+            onPurgeBackup={handlePurgeDeletedBackup}
+            onNotifyBackupDownload={(msg) => showToast(msg)}
           />
         ) : (
           <EngagementList
@@ -1531,16 +2650,20 @@ export function App() {
         }
       />
 
-      {/* Independence Declaration & E-Sign Modal */}
-      {modalEngagement && (
+      {/* Independence Declaration & E-Sign Modal (Audit Only) */}
+      {modalEngagement && modalEngagement.department === 'AUDIT' && (
         <IndependenceDeclarationModal
           engagement={modalEngagement}
+          roster={roster}
           currentUser={currentUser}
           targetUserId={independenceModal?.targetUserId}
           onConfirmESign={handleConfirmIndependenceESign}
           onClose={() => setIndependenceModal(null)}
         />
       )}
+
+      {/* Global Floating Scroll to Top Button */}
+      <ScrollToTopButton />
     </div>
   );
 }

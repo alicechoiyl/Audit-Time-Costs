@@ -1,11 +1,19 @@
 import React, { useMemo, useState } from 'react';
 import { EyeOff, Lock, Plus, Search } from 'lucide-react';
-import type { AuditEngagement, Department, EngagementStatus, StaffMember } from '../types/audit';
+import type {
+  AuditEngagement,
+  Department,
+  EngagementStatus,
+  StaffMember,
+} from '../types/audit';
 import {
   calculateRpg7Summary,
   formatDateDisplay,
   formatRM,
+  getConfirmedFeeBreakdown,
+  getDepartmentFirmEntity,
   getDepartmentLabel,
+  getEngagementJobReference,
   getStatusLabel,
 } from '../utils/rpg7';
 import {
@@ -55,8 +63,9 @@ export const EngagementList: React.FC<EngagementListProps> = ({
       if (search.trim()) {
         const q = search.trim().toLowerCase();
         const matchName = eng.client_info.client_name.toLowerCase().includes(q);
+        const matchRef = getEngagementJobReference(eng).toLowerCase().includes(q);
         const matchId = eng.engagement_id.toLowerCase().includes(q);
-        if (!matchName && !matchId) return false;
+        if (!matchName && !matchRef && !matchId) return false;
       }
       return true;
     });
@@ -81,7 +90,7 @@ export const EngagementList: React.FC<EngagementListProps> = ({
             Client Engagements &amp; Budgets
           </h1>
           <p className="mt-1 text-xs text-[#303841]/70">
-            Row-level privacy enforced across Audit, Accounts &amp; Finance departments.
+            Ing Wang &amp; Co. (Firm No. AF-1499) for Audit · TJW Group for Accounts &amp; Finance · Row-level privacy enforced.
           </p>
         </div>
 
@@ -227,54 +236,74 @@ export const EngagementList: React.FC<EngagementListProps> = ({
                   );
                   const access = evaluateEngagementAccess(currentUser, eng);
 
-                  const statusAccent =
+                  const statusBadgeClasses =
                     eng.status === 'APPROVED_COMPLETED'
-                      ? 'text-[#76ABAE]'
+                      ? 'border-[#BBF7D0] bg-[#F0FDF4] text-[#15803D]'
                       : eng.status === 'RETURNED_BY_LEVEL_1' ||
-                        eng.status === 'RETURNED_BY_LEVEL_2' ||
-                        eng.status === 'PENDING_LEVEL_1' ||
+                        eng.status === 'RETURNED_BY_LEVEL_2'
+                      ? 'border-[#FECACA] bg-[#FEF2F2] text-[#B91C1C]'
+                      : eng.status === 'PENDING_LEVEL_1' ||
                         eng.status === 'PENDING_LEVEL_2'
-                      ? 'text-[#FF5722]'
-                      : 'text-[#303841]';
+                      ? 'border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]'
+                      : 'border-[#CBD5E1] bg-[#F1F5F9] text-[#64748B]';
+
+                  const isOverHours =
+                    eng.time_budget.allowed_hours_cap > 0 &&
+                    eng.time_budget.total_planned_hours > eng.time_budget.allowed_hours_cap;
 
                   return (
                     <tr
                       key={eng.engagement_id}
                       onClick={() => onSelectEngagement(eng.engagement_id)}
-                      className="cursor-pointer even:bg-[#EFE8DD]/25 hover:bg-[#EFE8DD]/55 transition-colors"
+                      className="cursor-pointer even:bg-[#F8F6F2]/70 hover:bg-[#EFE8DD]/55 transition-colors"
                     >
                       <td className="px-4 py-3.5">
                         <div className="flex items-center gap-2">
-                          <span className="font-semibold text-[#303841]">
+                          <span className="font-semibold text-[#1E293B]">
                             {eng.client_info.client_name || 'Untitled New Engagement'}
                           </span>
                           {eng.status === 'APPROVED_COMPLETED' && (
-                            <Lock className="h-3 w-3 text-[#76ABAE]" />
+                            <Lock className="h-3 w-3 text-[#15803D]" />
                           )}
                         </div>
-                        <p className="mt-0.5 text-[11px] text-[#303841]/65 font-mono">
-                          {eng.engagement_id} · {getDepartmentLabel(eng.department)} · Lead:{' '}
+                        <p className="mt-0.5 text-[11px] text-[#64748B] font-mono">
+                          {getDepartmentFirmEntity(eng.department).displayWithReg} ·{' '}
+                          {getEngagementJobReference(eng)} · {getDepartmentLabel(eng.department)} · Lead:{' '}
                           {eng.team_assignment.lead_pic_name}
                         </p>
                       </td>
-                      <td className="px-4 py-3.5 font-mono text-[#303841]/80 tabular-nums whitespace-nowrap">
+                      <td className="px-4 py-3.5 font-mono text-[#1E293B] tabular-nums whitespace-nowrap">
                         {formatDateDisplay(eng.client_info.fye_date)}
                       </td>
-                      <td className="px-4 py-3.5 text-right font-mono text-[#303841] tabular-nums whitespace-nowrap">
+                      <td className="px-4 py-3.5 text-right font-mono text-[#1E293B] tabular-nums whitespace-nowrap">
                         {formatRM(eng.financials.cy_revenue)}
                       </td>
-                      <td className="px-4 py-3.5 text-right font-mono font-semibold text-[#303841] tabular-nums whitespace-nowrap">
+                      <td className="px-4 py-3.5 text-right font-mono font-semibold text-[#1E293B] tabular-nums whitespace-nowrap">
                         {formatRM(rpg7.highestBenchmark.recommendedFee)}
                       </td>
-                      <td className="px-4 py-3.5 text-right font-mono text-[#303841] tabular-nums whitespace-nowrap">
+                      <td
+                        className={`px-4 py-3.5 text-right font-mono tabular-nums whitespace-nowrap ${
+                          isOverHours ? 'font-bold text-[#B91C1C]' : 'text-[#1E293B]'
+                        }`}
+                      >
                         {eng.time_budget.total_planned_hours.toFixed(1)} /{' '}
                         {eng.time_budget.allowed_hours_cap.toFixed(1)} hrs
                       </td>
                       <td className="px-4 py-3.5">
-                        <p className={`font-semibold ${statusAccent}`}>
+                        <span
+                          className={`inline-flex items-center rounded border px-2 py-0.5 text-[11px] font-semibold ${statusBadgeClasses}`}
+                        >
                           {getStatusLabel(eng.status)}
-                        </p>
-                        <p className="text-[11px] text-[#303841]/60">{access.accessModeLabel}</p>
+                        </span>
+                        {eng.status === 'APPROVED_COMPLETED' && (
+                          <div className="mt-1">
+                            <span className="inline-flex items-center rounded border border-[#BBF7D0] bg-[#F0FDF4] px-2 py-0.5 font-mono text-[10px] font-bold text-[#15803D] tabular-nums whitespace-nowrap">
+                              Confirmed Fee:{' '}
+                              {getConfirmedFeeBreakdown(eng).totalConfirmedDisplay}
+                            </span>
+                          </div>
+                        )}
+                        <p className="mt-0.5 text-[11px] text-[#64748B]">{access.accessModeLabel}</p>
                       </td>
                       <td className="px-4 py-3.5 text-right">
                         <button
@@ -283,7 +312,7 @@ export const EngagementList: React.FC<EngagementListProps> = ({
                             e.stopPropagation();
                             onSelectEngagement(eng.engagement_id);
                           }}
-                          className="rounded border border-[#303841]/25 bg-white px-3 py-1.5 text-xs font-semibold text-[#303841] hover:bg-[#303841] hover:text-white transition-colors whitespace-nowrap"
+                          className="rounded border border-[#E2DDD5] bg-white px-3 py-1.5 text-xs font-semibold text-[#303841] hover:border-[#303841] hover:bg-[#303841] hover:text-white transition-colors whitespace-nowrap"
                         >
                           Open Sheet
                         </button>

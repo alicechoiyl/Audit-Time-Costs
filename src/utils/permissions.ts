@@ -3,12 +3,16 @@ import type { AuditEngagement, StaffMember, SystemRole } from '../types/audit';
 export interface EngagementAccess {
   canView: boolean;
   canEditDraft: boolean;
+  canEditAsApprover: boolean;
+  canEditAuditLetterDetails: boolean;
   canSubmit: boolean;
+  canDeleteDraft: boolean;
+  canPartnerDeleteSubmitted: boolean;
   canLevel1Review: boolean;
   canLevel2Review: boolean;
   canManageFirstExtension: boolean;
   canManageSecondExtension: boolean;
-  canAuditAdminHandover: boolean;
+  canAccessFeeLetterPanel: boolean;
   canLogTimeCost: boolean;
   isSelfApprovalBlocked: boolean;
   accessModeLabel: string;
@@ -25,7 +29,14 @@ export function hasAnyRole(user: StaffMember | null | undefined, roles: SystemRo
 }
 
 export function getPrimaryRoleLabel(user: StaffMember): string {
-  const roles = user.roles?.length ? user.roles : user.role ? [user.role] : [];
+  const roles = (user.roles?.length ? user.roles : user.role ? [user.role] : []).filter(
+    (r): r is SystemRole =>
+      r === 'EXECUTOR' ||
+      r === 'REVIEWER' ||
+      r === 'MANAGER' ||
+      r === 'PARTNER' ||
+      r === 'SYSTEM_ADMIN'
+  );
   if (roles.length === 0) return 'Unassigned';
   const labels = roles.map((r) => {
     switch (r) {
@@ -37,13 +48,33 @@ export function getPrimaryRoleLabel(user: StaffMember): string {
         return 'Manager (L1)';
       case 'PARTNER':
         return 'Partner (L2)';
-      case 'AUDIT_ADMIN':
-        return 'Audit Admin';
       case 'SYSTEM_ADMIN':
         return 'System Admin';
     }
   });
   return labels.join(' + ');
+}
+
+export function canDeleteDraftEngagement(
+  user: StaffMember | null | undefined,
+  engagement: AuditEngagement
+): boolean {
+  if (!user || !user.is_active || user.is_locked) return false;
+  if (engagement.status !== 'DRAFT') return false;
+  const isCreatorOrSubmitter =
+    engagement.created_by_id === user.id ||
+    (Boolean(engagement.approvals.submitted_by_id) &&
+      engagement.approvals.submitted_by_id === user.id);
+  return isCreatorOrSubmitter;
+}
+
+export function canPartnerDeleteSubmittedEngagement(
+  user: StaffMember | null | undefined,
+  engagement: AuditEngagement
+): boolean {
+  if (!user || !user.is_active || user.is_locked) return false;
+  if (engagement.status === 'DRAFT') return false;
+  return hasRole(user, 'PARTNER');
 }
 
 export function evaluateEngagementAccess(
@@ -77,18 +108,16 @@ export function evaluateEngagementAccess(
   const isReviewer = hasRole(user, 'REVIEWER');
   const isManager = hasRole(user, 'MANAGER');
   const isPartner = hasRole(user, 'PARTNER');
-  const isAuditAdmin = hasRole(user, 'AUDIT_ADMIN');
   const isSystemAdmin = hasRole(user, 'SYSTEM_ADMIN');
 
-  // Strict row-level visibility rules:
-  // AUDIT: Assigned PIC(s), 1st Reviewer(s), 2nd Reviewer(s), Manager (L1), Partner (L2), System Admin,
-  //        and stage-gated Audit Admin (ONLY once APPROVED_COMPLETED).
-  // ACCOUNTS & FINANCE: Assigned PIC(s), Partner (L2), System Admin (NEVER Audit Admin, NEVER L1 Manager).
+  // Strict row-level visibility rules (5-Role Governance):
+  // AUDIT: Assigned PIC(s), 1st Reviewer(s), 2nd Reviewer(s), Manager (L1), Partner (L2), System Admin.
+  // ACCOUNTS & FINANCE: Assigned PIC(s), Partner (L2), System Admin (NEVER L1 Manager).
   let canView = false;
   if (isSystemAdmin || isPartner) {
     canView = true;
   } else if (isAudit) {
-    if (isManager || isAssignedTeamMember || (isAuditAdmin && isApproved)) {
+    if (isManager || isAssignedTeamMember) {
       canView = true;
     }
   } else {
@@ -110,9 +139,8 @@ export function evaluateEngagementAccess(
     isSubmitter && !isSystemAdmin && (canActAsLevel1 || canActAsLevel2);
 
   const canEditDraft =
-    isDraftOrReturned && (isAssignedPic || (isExecutor && engagement.created_by_id === user.id) || isSystemAdmin);
-
-  const canSubmit = canEditDraft;
+    isDraftOrReturned &&
+    (isAssignedPic || (isExecutor && engagement.created_by_id === user.id) || isSystemAdmin);
 
   const canLevel1Review =
     isAudit &&
@@ -125,14 +153,40 @@ export function evaluateEngagementAccess(
     (isPartner || isSystemAdmin) &&
     !selfBlocked;
 
+  const canEditAsApprover = (canLevel1Review || canLevel2Review) && !isApproved;
+
+  // Client letter fields (Company Registration Number, Year Started Handling Audit, Company Address)
+  // are editable by the assigned Audit Engagement Team before submission (Draft / Returned)
+  // and by active Level 1 Manager / Level 2 Partner approvers during pending review.
+  const canEditAuditLetterDetails =
+    isAudit &&
+    ((isDraftOrReturned &&
+      (isAssignedTeamMember ||
+        (isExecutor && engagement.created_by_id === user.id) ||
+        isManager ||
+        isPartner ||
+        isSystemAdmin)) ||
+      canEditAsApprover);
+
+  const canSubmit = canEditDraft;
+
+  // Draft deletion: exclusively the creating Executor / Submitter
+  const canDeleteDraft = canDeleteDraftEngagement(user, engagement);
+
+  // Post-submission deletion: exclusively users with the PARTNER role (locked for all others including System Admin)
+  const canPartnerDeleteSubmitted = canPartnerDeleteSubmittedEngagement(user, engagement);
+
   const canManageFirstExtension =
     isAudit && isApproved && (isManager || isSystemAdmin);
 
   const canManageSecondExtension =
     isAudit && isApproved && (isPartner || isSystemAdmin);
 
-  const canAuditAdminHandover =
-    isAudit && isApproved && (isAuditAdmin || isSystemAdmin);
+  // Direct Engagement Team Access to Proposed Audit Fee Letter (.docx & .pdf) + Mark Work Completed
+  const canAccessFeeLetterPanel =
+    isAudit &&
+    isApproved &&
+    (isAssignedTeamMember || isManager || isPartner || isSystemAdmin);
 
   const canLogTimeCost =
     !isApproved && (isAssignedTeamMember || isPartner || isManager || isSystemAdmin);
@@ -144,19 +198,22 @@ export function evaluateEngagementAccess(
   else if (isPartner) accessModeLabel = 'Partner Oversight';
   else if (isManager && canLevel1Review) accessModeLabel = 'Level 1 Manager Review';
   else if (isManager && selfBlocked) accessModeLabel = 'Self-Approval Blocked';
-  else if (isAuditAdmin && isApproved && isAudit) accessModeLabel = 'Audit Admin Handover';
   else if (canEditDraft) accessModeLabel = 'Executor Editor';
   else if (isAssigned1stRev || isAssigned2ndRev || isReviewer) accessModeLabel = 'Assigned Reviewer';
 
   return {
     canView,
     canEditDraft,
+    canEditAsApprover,
+    canEditAuditLetterDetails,
     canSubmit,
+    canDeleteDraft,
+    canPartnerDeleteSubmitted,
     canLevel1Review,
     canLevel2Review,
     canManageFirstExtension,
     canManageSecondExtension,
-    canAuditAdminHandover,
+    canAccessFeeLetterPanel,
     canLogTimeCost,
     isSelfApprovalBlocked: selfBlocked,
     accessModeLabel,
@@ -186,12 +243,16 @@ function denyAll(): EngagementAccess {
   return {
     canView: false,
     canEditDraft: false,
+    canEditAsApprover: false,
+    canEditAuditLetterDetails: false,
     canSubmit: false,
+    canDeleteDraft: false,
+    canPartnerDeleteSubmitted: false,
     canLevel1Review: false,
     canLevel2Review: false,
     canManageFirstExtension: false,
     canManageSecondExtension: false,
-    canAuditAdminHandover: false,
+    canAccessFeeLetterPanel: false,
     canLogTimeCost: false,
     isSelfApprovalBlocked: false,
     accessModeLabel: 'Restricted',
@@ -206,15 +267,18 @@ export function canAccessDangerZone(role: string | string[] | null | undefined):
 
 export function canDeleteEngagement(
   role: string | string[] | null | undefined,
-  status: string | null | undefined
+  status: string | null | undefined,
+  isCreator: boolean = false
 ): boolean {
-  if (!role || !status) return false;
+  if (!status) return false;
+  // Draft status: only the creating Executor / Submitter can delete their own draft
+  if (status === 'DRAFT') {
+    return Boolean(isCreator);
+  }
+  // Post-submission (any status other than DRAFT): exclusively Partner role
+  if (!role) return false;
   const list = Array.isArray(role) ? role : [role];
-  const isPartner = list.some((r) => ['PARTNER', 'AUDIT_PARTNER', 'Partner'].includes(r));
-  const isAdmin = list.some((r) => ['SYSTEM_ADMIN', 'Admin'].includes(r));
-  const isApproved = status === 'APPROVED_COMPLETED' || status === 'APPROVED_ACTIVE' || status === 'APPROVED';
-  if (isApproved && !isPartner) return false;
-  return isPartner || isAdmin;
+  return list.some((r) => ['PARTNER', 'AUDIT_PARTNER', 'Partner'].includes(r));
 }
 
 export const CAN_PURGE_AUDIT_LOGS = false as const;
@@ -223,6 +287,10 @@ export function canViewAuditTrail(role: string | string[] | null | undefined): b
   if (!role) return false;
   const list = Array.isArray(role) ? role : [role];
   return list.some((r) => r === 'SYSTEM_ADMIN' || r === 'Admin');
+}
+
+export function canManageDeletedBackups(role: string | string[] | null | undefined): boolean {
+  return canViewAuditTrail(role);
 }
 
 export const CAN_DELETE_AUDIT_LOGS = false as const;

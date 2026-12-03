@@ -1,14 +1,13 @@
 import React, { useState } from 'react';
-import { Check, Copy, Download, Printer, X } from 'lucide-react';
+import { Check, Copy, Download, FileText, Printer, X } from 'lucide-react';
 import type { AuditEngagement } from '../types/audit';
+import { getEngagementJobReference } from '../utils/rpg7';
 import {
-  calculateRpg7Summary,
-  calculateYoYPercent,
-  formatDateDisplay,
-  formatPercent,
-  formatRM,
-} from '../utils/rpg7';
-import { downloadProposedAuditFeeDocx } from '../utils/docxLetterExporter';
+  buildProposedAuditFeeLetterData,
+  downloadProposedAuditFeeDocx,
+  downloadProposedAuditFeePdf,
+  ING_WANG_LETTERHEAD,
+} from '../utils/docxLetterExporter';
 
 interface FeeIncreaseLetterModalProps {
   engagement: AuditEngagement;
@@ -20,63 +19,53 @@ export const FeeIncreaseLetterModal: React.FC<FeeIncreaseLetterModalProps> = ({
   onClose,
 }) => {
   const [copied, setCopied] = useState(false);
+  const [downloadingDocx, setDownloadingDocx] = useState(false);
 
-  const rpg7 = calculateRpg7Summary(
-    engagement.financials.cy_revenue,
-    engagement.financials.cy_assets,
-    engagement.financials.cy_expenses,
-    engagement.prior_fees.py_audit_fee
-  );
-
-  const revYoY = calculateYoYPercent(
-    engagement.financials.cy_revenue,
-    engagement.financials.py_revenue
-  );
-  const assetsYoY = calculateYoYPercent(
-    engagement.financials.cy_assets,
-    engagement.financials.py_assets
-  );
-
-  const decidedCy =
-    engagement.approvals.decided_cy_audit_fee ?? engagement.prior_fees.py_audit_fee;
-  const decidedMbrs = engagement.approvals.decided_mbrs_fee ?? 0;
-  const decidedNy = engagement.approvals.decided_ny_audit_fee;
-  const feeDelta = decidedCy - engagement.prior_fees.py_audit_fee;
-  const feeDeltaPct =
-    engagement.prior_fees.py_audit_fee > 0
-      ? (feeDelta / engagement.prior_fees.py_audit_fee) * 100
-      : 0;
-
-  const letterDate = engagement.approvals.partner_approved_at
-    ? formatDateDisplay(engagement.approvals.partner_approved_at)
-    : formatDateDisplay(new Date().toISOString());
-
-  const plainTextLetter = `MERIDIAN AUDIT PLT (Chartered Accountants, Malaysia)
-Date: ${letterDate}
-Ref: ${engagement.engagement_id}/FEE-REV
-
-The Board of Directors
-${engagement.client_info.client_name}
-(${engagement.client_info.registration_no})
-
-Dear Directors,
-
-LETTER OF PROPOSED AUDIT FEE — FINANCIAL YEAR ENDED ${formatDateDisplay(
-    engagement.client_info.fye_date
-  ).toUpperCase()}
-
-- Prior Year Audit Fee: ${engagement.prior_fees.newly_incorporated ? 'N/A (Newly Incorporated)' : formatRM(engagement.prior_fees.py_audit_fee)}
-- Proposed Current Year Audit Fee: ${formatRM(decidedCy)}
-- MBRS Conversion Fee: ${formatRM(decidedMbrs)}
-- Total Current Year Statutory Fee: ${formatRM(decidedCy + decidedMbrs)}
-${decidedNy ? `- Indicative Next Year Audit Fee: ${formatRM(decidedNy)}\n` : ''}${
-    engagement.approvals.fee_variance_reason
-      ? `\nBasis of Revision:\n${engagement.approvals.fee_variance_reason}\n`
-      : ''
+  // Strictly Audit department only; never applicable to Accounts or Finance
+  if (engagement.department !== 'AUDIT') {
+    return null;
   }
-Yours faithfully,
-${engagement.approvals.partner_approver_name || engagement.team_assignment.partner_name || 'Managing Partner'}
-Meridian Audit PLT`;
+
+  const jobRef = getEngagementJobReference(engagement);
+  const data = buildProposedAuditFeeLetterData(engagement, new Date());
+
+  const plainTextLetter = `${ING_WANG_LETTERHEAD.firmName} | ${ING_WANG_LETTERHEAD.firmNo} | ${ING_WANG_LETTERHEAD.qualification}
+${ING_WANG_LETTERHEAD.addressLine}
+${ING_WANG_LETTERHEAD.contactLine}
+
+Our Ref : ${data.ourRef}
+Date: ${data.generationDate}
+
+${data.clientName}
+Company No.: ${data.registrationNo}${
+    data.companyAddressLines.length > 0 ? `\n${data.companyAddressLines.join('\n')}` : ''
+  }
+
+Dear Sirs / Madam,
+
+${data.clientName}
+AUDIT FOR THE YEAR ENDED ${data.fyeUpper}
+
+${data.paragraph1}
+
+${data.paragraph2}
+
+${data.paragraph3Prefix}${data.paragraph3Year}${data.paragraph3Suffix}
+
+${data.paragraph4Prefix}${data.paragraph4AuditFee}${
+    data.includeMbrsClause ? `${data.paragraph4Mid}${data.paragraph4MbrsFee}` : ''
+  }${data.paragraph4Mid2}${data.paragraph4Fye}${data.paragraph4Suffix}
+
+${data.paragraph5}
+
+${data.paragraph6}
+
+Yours faithfully,                                    Acknowledge receipt
+
+
+Ing Wang & Co.                                       ……………………………
+                                                     Director
+                                                     (Please chop and sign)`;
 
   const handleCopy = async () => {
     try {
@@ -88,18 +77,29 @@ Meridian Audit PLT`;
     }
   };
 
+  const handleDownloadWord = async () => {
+    setDownloadingDocx(true);
+    try {
+      await downloadProposedAuditFeeDocx(engagement);
+    } finally {
+      setDownloadingDocx(false);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#303841]/55 p-4 backdrop-blur-[1px]">
-      <div className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-lg border border-[#303841]/20 bg-white shadow-2xl">
+      <div className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-lg border border-[#303841]/20 bg-white shadow-2xl">
         {/* Top Modal Action Bar */}
         <div className="no-print flex flex-wrap items-center justify-between gap-2 border-b border-[#EFE8DD] bg-[#303841] px-6 py-3.5 text-white">
           <div>
-            <h2 className="text-sm font-semibold">Letter of Proposed Audit Fee</h2>
+            <h2 className="text-sm font-semibold">
+              Letter of Proposed Audit Fee — Ing Wang &amp; Co. (Firm No. AF-1499)
+            </h2>
             <p className="text-xs text-[#EFE8DD]/75">
-              MIA RPG 7 Client Proposal · {engagement.engagement_id}
+              Chartered Accountants (M) · Official Audit Client Letter · {jobRef} · Dated {data.generationDate}
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={handleCopy}
@@ -110,16 +110,25 @@ Meridian Audit PLT`;
             </button>
             <button
               type="button"
-              onClick={() => downloadProposedAuditFeeDocx(engagement)}
-              className="inline-flex items-center gap-1.5 rounded-md bg-[#76ABAE] px-3 py-1.5 text-xs font-semibold text-[#303841] hover:bg-[#66989b] whitespace-nowrap"
+              disabled={downloadingDocx}
+              onClick={handleDownloadWord}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#76ABAE] px-3 py-1.5 text-xs font-semibold text-[#303841] hover:bg-[#66989b] disabled:opacity-50 whitespace-nowrap"
+            >
+              <FileText className="h-3.5 w-3.5" />
+              {downloadingDocx ? 'Generating...' : 'Download Word (.docx)'}
+            </button>
+            <button
+              type="button"
+              onClick={() => downloadProposedAuditFeePdf(engagement)}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#FF5722] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#e64a19] whitespace-nowrap"
             >
               <Download className="h-3.5 w-3.5" />
-              Download .docx
+              Download PDF (.pdf)
             </button>
             <button
               type="button"
               onClick={() => window.print()}
-              className="inline-flex items-center gap-1.5 rounded-md bg-[#FF5722] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#e64a19] whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 rounded-md border border-white/25 bg-white/10 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/20 whitespace-nowrap"
             >
               <Printer className="h-3.5 w-3.5" />
               Print
@@ -135,97 +144,88 @@ Meridian Audit PLT`;
           </div>
         </div>
 
-        {/* Printable Document Body */}
-        <div className="overflow-y-auto px-10 py-8 text-sm leading-relaxed text-[#303841]">
-          <div className="flex items-start justify-between border-b border-[#EFE8DD] pb-5">
-            <div>
-              <p className="text-base font-bold tracking-tight text-[#303841]">
-                MERIDIAN AUDIT PLT
+        {/* Printable Document Body — Strictly Uniform #1A1A1A Single-Color Text */}
+        <div className="overflow-y-auto bg-[#EFE8DD]/30 p-6 sm:p-8">
+          <article className="mx-auto max-w-[740px] rounded border border-[#303841]/15 bg-white px-8 py-9 sm:px-12 sm:py-11 text-[13px] leading-[1.65] text-[#1A1A1A]">
+            {/* Official Letterhead */}
+            <header className="border-b border-[#1A1A1A] pb-4 text-center text-[#1A1A1A]">
+              <p className="text-[14px] font-bold tracking-wide">
+                {ING_WANG_LETTERHEAD.firmName} | {ING_WANG_LETTERHEAD.firmNo} |{' '}
+                {ING_WANG_LETTERHEAD.qualification}
               </p>
-              <p className="text-xs text-[#303841]/70">
-                Chartered Accountants (AF 002194) · Kuala Lumpur, Malaysia
-              </p>
+              <p className="mt-1 text-[12px]">{ING_WANG_LETTERHEAD.addressLine}</p>
+              <p className="text-[12px] whitespace-pre-wrap">{ING_WANG_LETTERHEAD.contactLine}</p>
+            </header>
+
+            {/* Reference & Current Generation Date */}
+            <div className="mt-6 space-y-2 text-[#1A1A1A]">
+              <p>Our Ref : {data.ourRef}</p>
+              <p>Date: {data.generationDate}</p>
             </div>
-            <div className="text-right font-mono text-xs text-[#303841]/75 tabular-nums">
-              <p>Date: {letterDate}</p>
-              <p>Ref: {engagement.engagement_id}/FEE-REV</p>
+
+            {/* Recipient Block */}
+            <div className="mt-6 space-y-0.5 text-[#1A1A1A]">
+              <p className="font-bold">{data.clientName}</p>
+              <p>Company No.: {data.registrationNo}</p>
+              {data.companyAddressLines.map((line, idx) => (
+                <p key={idx}>{line}</p>
+              ))}
             </div>
-          </div>
 
-          <div className="mt-6 space-y-1 text-sm">
-            <p className="font-semibold">The Board of Directors</p>
-            <p className="font-semibold">{engagement.client_info.client_name}</p>
-            <p className="text-xs text-[#303841]/65">
-              Registration No: {engagement.client_info.registration_no || '—'}
-            </p>
-          </div>
+            {/* Salutation & Subject */}
+            <div className="mt-6 space-y-5 text-[#1A1A1A]">
+              <p>Dear Sirs / Madam,</p>
 
-          <p className="mt-5 font-semibold underline underline-offset-4">
-            LETTER OF PROPOSED AUDIT FEE FOR THE FINANCIAL YEAR ENDED{' '}
-            {formatDateDisplay(engagement.client_info.fye_date).toUpperCase()}
-          </p>
-
-          <table className="mt-4 w-full border-collapse border border-[#EFE8DD] text-xs">
-            <thead>
-              <tr className="bg-[#303841] text-white">
-                <th className="px-3 py-2 text-left font-semibold">Financial Indicator</th>
-                <th className="px-3 py-2 text-right font-semibold">Prior Year (RM)</th>
-                <th className="px-3 py-2 text-right font-semibold">Current Year (RM)</th>
-                <th className="px-3 py-2 text-right font-semibold">YoY Change</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#EFE8DD] font-mono tabular-nums">
-              <tr>
-                <td className="px-3 py-2 font-sans">Gross Revenue</td>
-                <td className="px-3 py-2 text-right">{formatRM(engagement.financials.py_revenue)}</td>
-                <td className="px-3 py-2 text-right font-semibold">{formatRM(engagement.financials.cy_revenue)}</td>
-                <td className="px-3 py-2 text-right">{formatPercent(revYoY)}</td>
-              </tr>
-              <tr>
-                <td className="px-3 py-2 font-sans">Total Assets (Excl. Intangibles)</td>
-                <td className="px-3 py-2 text-right">{formatRM(engagement.financials.py_assets)}</td>
-                <td className="px-3 py-2 text-right font-semibold">{formatRM(engagement.financials.cy_assets)}</td>
-                <td className="px-3 py-2 text-right">{formatPercent(assetsYoY)}</td>
-              </tr>
-            </tbody>
-          </table>
-
-          <p className="mt-4 text-xs">
-            MIA RPG 7 (Revised) governing minimum benchmark ({rpg7.highestBenchmark.basis}):{' '}
-            <strong className="font-mono">{formatRM(rpg7.highestBenchmark.recommendedFee)}</strong>.
-          </p>
-
-          <div className="mt-4 rounded-md border border-[#EFE8DD] bg-[#EFE8DD]/40 p-4">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <div>
-                <p className="text-xs text-[#303841]/65">Current Year Audit Fee</p>
-                <p className="mt-0.5 font-mono text-base font-bold text-[#303841] tabular-nums">
-                  {formatRM(decidedCy)}
-                </p>
-                <p className="font-mono text-[11px] text-[#303841]/65 tabular-nums">
-                  {feeDelta >= 0 ? '+' : ''}
-                  {formatRM(feeDelta)} ({formatPercent(feeDeltaPct)})
-                </p>
-              </div>
-              <div>
-                <p className="text-xs text-[#303841]/65">MBRS Conversion Fee</p>
-                <p className="mt-0.5 font-mono text-base font-bold text-[#76ABAE] tabular-nums">
-                  {formatRM(decidedMbrs)}
-                </p>
-              </div>
-              <div>
-                <p className="text-xs text-[#303841]/65">Total CY Fee (Audit + MBRS)</p>
-                <p className="mt-0.5 font-mono text-base font-bold text-[#FF5722] tabular-nums">
-                  {formatRM(decidedCy + decidedMbrs)}
+              <div className="font-bold leading-[1.45]">
+                <p>{data.clientName}</p>
+                <p className="underline underline-offset-4">
+                  AUDIT FOR THE YEAR ENDED {data.fyeUpper}
                 </p>
               </div>
             </div>
-            {engagement.approvals.fee_variance_reason && (
-              <p className="mt-3 border-t border-[#EFE8DD] pt-2 text-xs text-[#303841]/80">
-                <strong>Partner Basis:</strong> {engagement.approvals.fee_variance_reason}
+
+            {/* Exact Verbatim Body Paragraphs */}
+            <div className="mt-6 space-y-4 text-justify text-[#1A1A1A]">
+              <p>{data.paragraph1}</p>
+              <p>{data.paragraph2}</p>
+              <p>
+                {data.paragraph3Prefix}
+                <strong>{data.paragraph3Year}</strong>
+                {data.paragraph3Suffix}
               </p>
-            )}
-          </div>
+              <p>
+                {data.paragraph4Prefix}
+                <strong>{data.paragraph4AuditFee}</strong>
+                {data.includeMbrsClause && (
+                  <>
+                    {data.paragraph4Mid}
+                    <strong>{data.paragraph4MbrsFee}</strong>
+                  </>
+                )}
+                {data.paragraph4Mid2}
+                <strong>{data.paragraph4Fye}</strong>
+                {data.paragraph4Suffix}
+              </p>
+              <p>{data.paragraph5}</p>
+              <p>{data.paragraph6}</p>
+            </div>
+
+            {/* Two-Column Footer Sign-Off */}
+            <div className="mt-10 grid grid-cols-2 gap-8 text-[#1A1A1A]">
+              <div>
+                <p>Yours faithfully,</p>
+                <div className="h-16" />
+                <p className="font-bold">Ing Wang &amp; Co.</p>
+              </div>
+              <div>
+                <p>Acknowledge receipt</p>
+                <div className="h-16" />
+                <p className="tracking-widest select-none">……………………………</p>
+                <p className="mt-1">Director</p>
+                <p>(Please chop and sign)</p>
+              </div>
+            </div>
+          </article>
         </div>
       </div>
     </div>

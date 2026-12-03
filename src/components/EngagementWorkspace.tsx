@@ -1,16 +1,22 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   ArrowLeft,
+  Calculator,
   Calendar,
   CheckCircle2,
   CheckSquare,
   Download,
+  Edit3,
+  Eye,
   FileSignature,
   FileText,
+  History,
   Lock,
   Printer,
   RotateCcw,
+  Save,
   Send,
   ShieldAlert,
   Sparkles,
@@ -20,6 +26,7 @@ import {
 } from 'lucide-react';
 import type {
   AiVerificationResult,
+  ApproverAmendmentEntry,
   AuditEngagement,
   AuditLogEntry,
   AuditSection,
@@ -27,23 +34,35 @@ import type {
   DocumentCategory,
   EngagementDocument,
   MilestoneStep,
-  QuotationType,
+  PartnerFeeDecisionPayload,
   StaffMember,
   TimeCostEntry,
 } from '../types/audit';
 import {
+  calculateFinancialVariance,
   calculateHourBudgetBreakdown,
   calculateRpg7Summary,
   calculateWorkingDaysBetween,
-  calculateYoYPercent,
   computeActiveEngagementFee,
+  computeActiveFeePoolBreakdown,
   computeAutoMilestones,
   formatDateDisplay,
-  formatPercent,
+  formatDateTimeDisplay,
   formatRM,
+  getCompanyAddressLines,
+  getConfirmedFeeBreakdown,
+  getDepartmentFirmEntity,
   getDepartmentLabel,
+  getEngagementJobReference,
   getExecutorRateForTier,
+  getRpg7BasisRank,
+  getSelectedTargetFeeCategories,
   getStatusLabel,
+  isAccountsDoneByTu,
+  isQuotationRowRange,
+  type QuotationFeeKey,
+  sortTargetFeeCategories,
+  TARGET_FEE_CATEGORY_OPTIONS,
 } from '../utils/rpg7';
 import {
   createAccountsFinanceSections,
@@ -55,33 +74,60 @@ import {
   extractFinancialsFromEngagementDocs,
   verifyEngagementDocsWithAi,
 } from '../utils/aiFinancialExtractor';
-import { downloadProposedAuditFeeDocx } from '../utils/docxLetterExporter';
+import { buildEffectiveIndependenceDeclarations } from '../utils/independenceExporter';
+import { computeApproverAmendments } from '../utils/approverAmendments';
 import { SectionHoursPlanner } from './SectionHoursPlanner';
 import { PartnerPricingDesk } from './PartnerPricingDesk';
 import { BudgetSummaryPdfModal } from './BudgetSummaryPdfModal';
+import type { PdfDocumentMode } from '../utils/budgetPdfExporter';
 import { FeeIncreaseLetterModal } from './FeeIncreaseLetterModal';
 import { DangerZonePanel } from './DangerZonePanel';
 import { AuditTrailPanel } from './AuditTrailPanel';
+import { DocumentPreviewModal } from './DocumentPreviewModal';
+import {
+  deleteEngagementFileFromIndexedDB,
+  formatFileSizeLabel,
+  hydrateDocumentsWithDataUrls,
+  saveEngagementFileToIndexedDB,
+  triggerDocumentDownload,
+} from '../utils/documentStorage';
+import { downloadAllEngagementDocsAsZip } from '../utils/zipExporter';
 
 interface EngagementWorkspaceProps {
   engagement: AuditEngagement;
+  approverBaseline?: AuditEngagement;
   currentUser: StaffMember;
   roster: StaffMember[];
   timeEntries: TimeCostEntry[];
   auditLogs: readonly AuditLogEntry[];
   onBack: () => void;
   onUpdateEngagement: (updated: AuditEngagement) => void;
+  onSaveDraft: (eng: AuditEngagement) => void;
+  onSaveApproverAmendments: (
+    eng: AuditEngagement,
+    entries: ApproverAmendmentEntry[]
+  ) => void;
   onSubmitEngagement: (eng: AuditEngagement) => void;
-  onLevel1Approve: (eng: AuditEngagement, notes: string) => void;
-  onLevel1Return: (eng: AuditEngagement, note: string) => void;
+  onLevel1Approve: (
+    eng: AuditEngagement,
+    notes: string,
+    pendingAmendments?: ApproverAmendmentEntry[]
+  ) => void;
+  onLevel1Return: (
+    eng: AuditEngagement,
+    note: string,
+    pendingAmendments?: ApproverAmendmentEntry[]
+  ) => void;
   onLevel2Approve: (
     eng: AuditEngagement,
-    cyFee: number,
-    mbrsFee: number,
-    nyFee: number | null,
-    reason: string
+    payload: PartnerFeeDecisionPayload,
+    pendingAmendments?: ApproverAmendmentEntry[]
   ) => void;
-  onLevel2Return: (eng: AuditEngagement, note: string) => void;
+  onLevel2Return: (
+    eng: AuditEngagement,
+    note: string,
+    pendingAmendments?: ApproverAmendmentEntry[]
+  ) => void;
   onUpdateExtension: (
     eng: AuditEngagement,
     milestoneKey: MilestoneStep['key'],
@@ -91,28 +137,70 @@ interface EngagementWorkspaceProps {
   ) => void;
   onOpenIndependenceModal: (engagementId: string, targetUserId?: string) => void;
   onOpenTimeLedger: () => void;
-  onAuditAdminDocxDownload: (eng: AuditEngagement, filename: string) => void;
-  onAuditAdminToggleCompleted: (eng: AuditEngagement, completed: boolean) => void;
-  onDeleteEngagement: (engagementId: string) => Promise<void>;
-  onResetBudgetHours: (engagementId: string) => Promise<void>;
+  onFeeLetterDownload: (eng: AuditEngagement, filename: string) => void;
+  onToggleWorkCompleted: (eng: AuditEngagement, completed: boolean) => void;
+  partnerPasswordConfigured: boolean;
+  onClaimPartnerPassword: (newPassword: string) => Promise<{ ok: boolean; error?: string }>;
+  onDeleteEngagement: (
+    engagementId: string,
+    reason?: string,
+    partnerPassword?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onResetBudgetHours: (
+    engagementId: string,
+    reason: string,
+    partnerPassword?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const DOC_CATEGORY_LABELS: Record<DocumentCategory, string> = {
-  CY_DRAFT_FS: '1. CY Draft Financial Statements / Trial Balance',
-  PY_AUDITED_FS: '2. PY Audited Financial Statements',
-  PY_INVOICE_FEE_NOTE: '3. PY Invoice / Fee Note',
-  CY_QUOTATION: '4. CY Quotation',
-  OTHER: '5. Other Supporting Document',
+  CY_DRAFT_FS: 'CY Draft FS / Trial Balance / SOFP / SOCI',
+  PY_AUDITED_FS: 'PY Audited Financial Statements',
+  PY_AUDIT_INVOICE: 'Audit Fee Invoice',
+  PY_COMPILATION_INVOICE: 'Compilation Fee Invoice',
+  PY_MBRS_INVOICE: 'MBRS Conversion Fee Invoice',
+  PY_TAX_INVOICE: 'Tax Fee Invoice',
+  PY_MITRS_INVOICE: 'MITRS Submission Fee Invoice',
+  PY_INVOICE_FEE_NOTE: 'Combined Invoice',
+  CY_QUOTATION: 'CY Quotation',
+  TU_AUDIT_CONFIRMATION: 'Audit Fee Confirmation',
+  TU_COMPILATION_CONFIRMATION: 'Compilation Fee Confirmation',
+  TU_MBRS_CONFIRMATION: 'MBRS Conversion Fee Confirmation',
+  TU_TAX_CONFIRMATION: 'Tax Fee Confirmation',
+  TU_MITRS_CONFIRMATION: 'MITRS Submission Fee Confirmation',
+  TU_COMBINED_CONFIRMATION: 'Combined Confirmation',
+  OTHER: 'Other Financial Statement',
 };
+
+const FS_DOC_CATEGORIES: DocumentCategory[] = ['CY_DRAFT_FS', 'PY_AUDITED_FS', 'OTHER'];
+const INVOICE_DOC_CATEGORIES: DocumentCategory[] = [
+  'PY_AUDIT_INVOICE',
+  'PY_COMPILATION_INVOICE',
+  'PY_MBRS_INVOICE',
+  'PY_TAX_INVOICE',
+  'PY_MITRS_INVOICE',
+  'PY_INVOICE_FEE_NOTE',
+];
+const TU_CONFIRMATION_DOC_CATEGORIES: DocumentCategory[] = [
+  'TU_AUDIT_CONFIRMATION',
+  'TU_COMPILATION_CONFIRMATION',
+  'TU_MBRS_CONFIRMATION',
+  'TU_TAX_CONFIRMATION',
+  'TU_MITRS_CONFIRMATION',
+  'TU_COMBINED_CONFIRMATION',
+];
 
 export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
   engagement,
+  approverBaseline,
   currentUser,
   roster,
   timeEntries,
   auditLogs,
   onBack,
   onUpdateEngagement,
+  onSaveDraft,
+  onSaveApproverAmendments,
   onSubmitEngagement,
   onLevel1Approve,
   onLevel1Return,
@@ -121,17 +209,22 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
   onUpdateExtension,
   onOpenIndependenceModal,
   onOpenTimeLedger,
-  onAuditAdminDocxDownload,
-  onAuditAdminToggleCompleted,
+  onFeeLetterDownload,
+  onToggleWorkCompleted,
+  partnerPasswordConfigured,
+  onClaimPartnerPassword,
   onDeleteEngagement,
   onResetBudgetHours,
 }) => {
-  const [uploadCategory, setUploadCategory] = useState<DocumentCategory>('CY_DRAFT_FS');
   const [isExtracting, setIsExtracting] = useState(false);
   const [extractError, setExtractError] = useState('');
   const [extractNotes, setExtractNotes] = useState('');
-  const [showPdfModal, setShowPdfModal] = useState(false);
+  const [pdfModalMode, setPdfModalMode] = useState<PdfDocumentMode | null>(null);
   const [showLetterModal, setShowLetterModal] = useState(false);
+  const [previewDoc, setPreviewDoc] = useState<EngagementDocument | null>(null);
+  const [isZippingDocs, setIsZippingDocs] = useState(false);
+  const [lastSavedAt, setLastSavedAt] = useState('');
+  const [amendmentsSavedAt, setAmendmentsSavedAt] = useState('');
   const [l1Notes, setL1Notes] = useState(engagement.approvals.manager_notes || '');
   const [l1ReturnNote, setL1ReturnNote] = useState('');
   const [l1Verifying, setL1Verifying] = useState(false);
@@ -142,15 +235,74 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
     reason: string;
   } | null>(null);
 
+  const handleExplicitSaveDraft = () => {
+    onSaveDraft(engagement);
+    setLastSavedAt(
+      new Date().toLocaleTimeString('en-MY', { hour: '2-digit', minute: '2-digit' })
+    );
+  };
+
   const isAudit = engagement.department === 'AUDIT';
-  const isFinance = engagement.department === 'FINANCE';
+  const firmEntity = getDepartmentFirmEntity(engagement.department);
   const access = evaluateEngagementAccess(currentUser, engagement);
-  const readOnly = !access.canEditDraft;
+  const readOnly = !(access.canEditDraft || access.canEditAsApprover);
+
+  const computePendingAmendmentsNow = (): ApproverAmendmentEntry[] => {
+    if (!access.canEditAsApprover || !approverBaseline) return [];
+    if (
+      engagement.status !== 'PENDING_LEVEL_1' &&
+      engagement.status !== 'PENDING_LEVEL_2'
+    ) {
+      return [];
+    }
+    return computeApproverAmendments(
+      approverBaseline,
+      engagement,
+      currentUser,
+      roster,
+      engagement.status
+    );
+  };
+
+  const pendingAmendments = useMemo(() => {
+    if (!access.canEditAsApprover || !approverBaseline) return [];
+    if (
+      engagement.status !== 'PENDING_LEVEL_1' &&
+      engagement.status !== 'PENDING_LEVEL_2'
+    ) {
+      return [];
+    }
+    return computeApproverAmendments(
+      approverBaseline,
+      engagement,
+      currentUser,
+      roster,
+      engagement.status
+    );
+  }, [access.canEditAsApprover, approverBaseline, engagement, currentUser, roster]);
+
+  const handleSaveApproverAmendmentsClick = () => {
+    const entries = computePendingAmendmentsNow();
+    if (entries.length === 0) return;
+    onSaveApproverAmendments(engagement, entries);
+    setAmendmentsSavedAt(
+      new Date().toLocaleTimeString('en-MY', { hour: '2-digit', minute: '2-digit' })
+    );
+  };
+
+  const liveRateForPool =
+    engagement.time_budget.charge_out_rate ||
+    getExecutorRateForTier(engagement.time_budget.executor_tier);
+  const liveActivePoolBreakdown = computeActiveFeePoolBreakdown(engagement);
+  const livePoolHours = calculateHourBudgetBreakdown(
+    liveActivePoolBreakdown.activeFeePool,
+    liveRateForPool
+  );
 
   const isOverCap =
     isAudit &&
-    engagement.time_budget.allowed_hours_cap > 0 &&
-    engagement.time_budget.total_planned_hours > engagement.time_budget.allowed_hours_cap;
+    livePoolHours.plannableSectionCapHours > 0 &&
+    engagement.time_budget.total_planned_hours > livePoolHours.plannableSectionCapHours;
 
   const recalcWithBudget = (draft: AuditEngagement): AuditEngagement => {
     const rate = getExecutorRateForTier(draft.time_budget.executor_tier);
@@ -177,60 +329,237 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
     const next = recalcWithBudget({
       ...engagement,
       department: dept,
-      quotation:
-        dept === 'FINANCE'
-          ? {
-              ...engagement.quotation,
-              quotation_issued: false,
-              quotation_type: 'NONE',
-              fixed_audit_fee: 0,
-            }
-          : engagement.quotation,
+      client_info: {
+        ...engagement.client_info,
+        file_number: dept === 'AUDIT' ? engagement.client_info.file_number || '' : undefined,
+        audit_start_year:
+          dept === 'AUDIT' ? engagement.client_info.audit_start_year || '' : undefined,
+        target_fee_category:
+          dept === 'AUDIT'
+            ? engagement.client_info.target_fee_category || 'AUDIT_FEE'
+            : engagement.client_info.target_fee_category,
+        target_fee_categories:
+          dept === 'AUDIT'
+            ? engagement.client_info.target_fee_categories &&
+              engagement.client_info.target_fee_categories.length > 0
+              ? engagement.client_info.target_fee_categories
+              : ['AUDIT_FEE']
+            : engagement.client_info.target_fee_categories,
+      },
       time_budget: {
         ...engagement.time_budget,
         total_planned_hours: 0,
         sections,
       },
+      independence:
+        dept === 'AUDIT'
+          ? {
+              ...engagement.independence,
+              declaration_date:
+                engagement.independence.declaration_date || new Date().toISOString().slice(0, 10),
+            }
+          : {
+              generated_at: '',
+              declaration_date: undefined,
+              declarations: [],
+            },
     });
     onUpdateEngagement(next);
   };
 
-  const handleUploadFiles = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files) return;
-    Array.from(files).forEach((file) => {
-      if (file.size > 15 * 1024 * 1024) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        const doc: EngagementDocument = {
-          id: `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+  const uploadFilesWithCategory = (
+    files: FileList | File[],
+    category: DocumentCategory,
+    replaceDocId?: string
+  ) => {
+    const validFiles = Array.from(files).filter((file) => file.size <= 25 * 1024 * 1024);
+    if (validFiles.length === 0) return;
+
+    Promise.all(
+      validFiles.map(async (file) => {
+        const docId = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const mimeType = file.type || 'application/octet-stream';
+        const { storageKey, slotCategory } = await saveEngagementFileToIndexedDB(
+          engagement.engagement_id,
+          {
+            id: docId,
+            category,
+            file_name: file.name,
+            mime_type: mimeType,
+            file_size_bytes: file.size,
+          },
+          file
+        );
+
+        return {
+          id: docId,
           file_name: file.name,
-          category: uploadCategory,
-          mime_type: file.type || 'application/octet-stream',
+          category,
+          slot_category: slotCategory,
+          storage_key: storageKey,
+          mime_type: mimeType,
           file_size_bytes: file.size,
-          data_url: String(reader.result || ''),
+          data_url: '',
           uploaded_by_id: currentUser.id,
           uploaded_by_name: currentUser.name,
           uploaded_at: new Date().toISOString(),
-        };
-        onUpdateEngagement({
-          ...engagement,
-          updated_at: new Date().toISOString(),
-          documents: [...engagement.documents, doc],
-        });
-      };
-      reader.readAsDataURL(file);
+        } satisfies EngagementDocument;
+      })
+    ).then(async (newDocs) => {
+      if (replaceDocId) {
+        const oldDoc = engagement.documents.find((d) => d.id === replaceDocId);
+        if (oldDoc) {
+          await deleteEngagementFileFromIndexedDB(oldDoc, engagement.engagement_id);
+        }
+      }
+      const baseDocs = replaceDocId
+        ? engagement.documents.filter((d) => d.id !== replaceDocId)
+        : engagement.documents;
+      onUpdateEngagement({
+        ...engagement,
+        updated_at: new Date().toISOString(),
+        documents: [...baseDocs, ...newDocs],
+      });
     });
-    e.target.value = '';
   };
 
-  const handleAiAutoFill = async () => {
-    if (engagement.documents.length === 0) return;
+  const handleDeleteDocument = async (doc: EngagementDocument) => {
+    if (readOnly) return;
+    await deleteEngagementFileFromIndexedDB(doc, engagement.engagement_id);
+    onUpdateEngagement({
+      ...engagement,
+      updated_at: new Date().toISOString(),
+      documents: engagement.documents.filter((d) => d.id !== doc.id),
+    });
+  };
+
+  const handleBulkZipDownload = async () => {
+    if (engagement.documents.length === 0 || isZippingDocs) return;
+    setIsZippingDocs(true);
+    try {
+      await downloadAllEngagementDocsAsZip(engagement);
+    } finally {
+      setIsZippingDocs(false);
+    }
+  };
+
+  const renderDocumentChip = (
+    doc: EngagementDocument,
+    options?: { allowReplace?: boolean; badgeOverride?: string }
+  ) => {
+    const categoryLabel = options?.badgeOverride || DOC_CATEGORY_LABELS[doc.category];
+    return (
+      <div
+        key={doc.id}
+        className="flex items-center justify-between gap-2 px-3 py-2 text-[11px]"
+      >
+        <div className="min-w-0 space-y-0.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="inline-flex items-center rounded bg-[#76ABAE]/20 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-[#303841] shrink-0">
+              {categoryLabel}
+            </span>
+            <p className="truncate font-semibold text-[#303841]" title={doc.file_name}>
+              {doc.file_name}
+            </p>
+          </div>
+          <p className="text-[10px] text-[#303841]/60">
+            {formatFileSizeLabel(doc.file_size_bytes)} · {doc.uploaded_by_name} ·{' '}
+            {formatDateDisplay(doc.uploaded_at.slice(0, 10))}
+          </p>
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => setPreviewDoc(doc)}
+            className="inline-flex items-center gap-1 rounded border border-[#76ABAE]/60 bg-[#76ABAE]/10 px-2 py-0.5 text-[10px] font-semibold text-[#303841] hover:bg-[#76ABAE]/25"
+            title="Preview document"
+          >
+            <Eye className="h-3 w-3 text-[#303841]" />
+            Preview
+          </button>
+          <button
+            type="button"
+            onClick={() => void triggerDocumentDownload(doc, engagement.engagement_id)}
+            className="inline-flex items-center gap-1 rounded border border-[#303841]/20 bg-white px-2 py-0.5 text-[10px] font-semibold text-[#303841] hover:bg-[#EFE8DD]"
+            title="Download file"
+          >
+            <Download className="h-3 w-3 text-[#76ABAE]" />
+            Download
+          </button>
+          {!readOnly && options?.allowReplace && (
+            <label className="cursor-pointer rounded border border-[#303841]/20 bg-white px-2 py-0.5 text-[10px] font-semibold text-[#303841] hover:bg-[#EFE8DD]">
+              Replace
+              <input
+                type="file"
+                accept=".pdf,.doc,.docx,.xlsx,.xls,.csv,.jpg,.jpeg,.png,.webp"
+                onChange={(e) => {
+                  if (e.target.files?.length) {
+                    handleUploadQuotationFiles(e.target.files, doc.id);
+                  }
+                  e.target.value = '';
+                }}
+                className="hidden"
+              />
+            </label>
+          )}
+          {!readOnly && (
+            <button
+              type="button"
+              onClick={() => void handleDeleteDocument(doc)}
+              className="rounded p-1 text-[#FF5722] hover:bg-[#FF5722]/10"
+              aria-label={`Remove ${doc.file_name}`}
+              title="Remove file"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const handleUploadQuotationFiles = (files: FileList | File[], replaceDocId?: string) => {
+    if (readOnly) return;
+    uploadFilesWithCategory(files, 'CY_QUOTATION', replaceDocId);
+  };
+
+  const addressLines = getCompanyAddressLines(engagement.client_info);
+
+  const handleAddressLineChange = (lineIndex: 0 | 1 | 2 | 3, value: string) => {
+    const nextLines: [string, string, string, string] = [...addressLines] as [
+      string,
+      string,
+      string,
+      string
+    ];
+    nextLines[lineIndex] = value;
+    onUpdateEngagement({
+      ...engagement,
+      client_info: {
+        ...engagement.client_info,
+        company_address_line1: nextLines[0],
+        company_address_line2: nextLines[1],
+        company_address_line3: nextLines[2],
+        company_address_line4: nextLines[3],
+        company_address: nextLines
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .join('\n'),
+      },
+    });
+  };
+
+  const handleAiAutoFill = async (docsToExtract: EngagementDocument[] = engagement.documents) => {
+    if (docsToExtract.length === 0) return;
     setIsExtracting(true);
     setExtractError('');
     setExtractNotes('');
     try {
-      const ext = await extractFinancialsFromEngagementDocs(engagement.documents);
+      const hydratedDocs = await hydrateDocumentsWithDataUrls(
+        engagement.engagement_id,
+        docsToExtract
+      );
+      const ext = await extractFinancialsFromEngagementDocs(hydratedDocs);
       const next = recalcWithBudget({
         ...engagement,
         client_info: {
@@ -257,19 +586,48 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
             !engagement.prior_fees.tax_agent_external && ext.py_tax_fee
               ? ext.py_tax_fee
               : engagement.prior_fees.py_tax_fee,
+          py_compilation_fee:
+            !engagement.prior_fees.compilation_na && ext.py_compilation_fee
+              ? ext.py_compilation_fee
+              : engagement.prior_fees.py_compilation_fee,
         },
         quotation:
-          !isFinance && ext.quoted_audit_fee && ext.quoted_audit_fee > 0
+          (ext.quoted_audit_fee && ext.quoted_audit_fee > 0) ||
+          (ext.quoted_tax_fee && ext.quoted_tax_fee > 0) ||
+          (ext.quoted_compilation_fee && ext.quoted_compilation_fee > 0)
             ? {
                 ...engagement.quotation,
                 quotation_issued: true,
-                quotation_type: 'FIXED',
-                quotation_ref: ext.quotation_ref || engagement.quotation.quotation_ref,
-                quotation_date: ext.quotation_date || engagement.quotation.quotation_date,
-                fixed_audit_fee: ext.quoted_audit_fee,
+                quotation_type:
+                  engagement.quotation.quotation_type === 'NONE'
+                    ? 'FIXED'
+                    : engagement.quotation.quotation_type,
+                fixed_audit_fee: ext.quoted_audit_fee || engagement.quotation.fixed_audit_fee,
                 fixed_tax_fee: ext.quoted_tax_fee || engagement.quotation.fixed_tax_fee,
+                fixed_compilation_fee:
+                  ext.quoted_compilation_fee || engagement.quotation.fixed_compilation_fee || 0,
               }
             : engagement.quotation,
+        tu_confirmed_fees: isAudit
+          ? {
+              audit_fee_na: Boolean(engagement.tu_confirmed_fees?.audit_fee_na),
+              audit_fee:
+                !engagement.tu_confirmed_fees?.audit_fee_na && ext.tu_confirmed_audit_fee
+                  ? ext.tu_confirmed_audit_fee
+                  : engagement.tu_confirmed_fees?.audit_fee ?? 0,
+              tax_fee_na: Boolean(engagement.tu_confirmed_fees?.tax_fee_na),
+              tax_fee:
+                !engagement.tu_confirmed_fees?.tax_fee_na && ext.tu_confirmed_tax_fee
+                  ? ext.tu_confirmed_tax_fee
+                  : engagement.tu_confirmed_fees?.tax_fee ?? 0,
+              compilation_fee_na: Boolean(engagement.tu_confirmed_fees?.compilation_fee_na),
+              compilation_fee:
+                !engagement.tu_confirmed_fees?.compilation_fee_na &&
+                ext.tu_confirmed_compilation_fee
+                  ? ext.tu_confirmed_compilation_fee
+                  : engagement.tu_confirmed_fees?.compilation_fee ?? 0,
+            }
+          : engagement.tu_confirmed_fees,
       });
       onUpdateEngagement(next);
       setExtractNotes(ext.extraction_notes || 'Financial figures extracted successfully via Gemini 2.5 Flash.');
@@ -283,8 +641,12 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
   const handleL1VerifyDocs = async () => {
     setL1Verifying(true);
     try {
+      const hydratedDocs = await hydrateDocumentsWithDataUrls(
+        engagement.engagement_id,
+        engagement.documents
+      );
       const result: AiVerificationResult = await verifyEngagementDocsWithAi({
-        documents: engagement.documents,
+        documents: hydratedDocs,
         submittedValues: {
           cy_revenue: engagement.financials.cy_revenue,
           py_revenue: engagement.financials.py_revenue,
@@ -313,13 +675,28 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
     const nextList = current.includes(memberId)
       ? current.filter((id) => id !== memberId)
       : [...current, memberId];
+
+    let nextTeam = {
+      ...engagement.team_assignment,
+      [field]: nextList,
+    };
+
+    if (field === 'pic_ids' && nextList.length > 0 && !nextList.includes(nextTeam.lead_pic_id)) {
+      const nextLead = roster.find((s) => s.id === nextList[0]);
+      if (nextLead) {
+        nextTeam = {
+          ...nextTeam,
+          lead_pic_id: nextLead.id,
+          lead_pic_name: nextLead.name,
+          lead_pic_email: nextLead.email,
+        };
+      }
+    }
+
     onUpdateEngagement({
       ...engagement,
       updated_at: new Date().toISOString(),
-      team_assignment: {
-        ...engagement.team_assignment,
-        [field]: nextList,
-      },
+      team_assignment: nextTeam,
     });
   };
 
@@ -344,6 +721,19 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
     engagement.prior_fees.py_audit_fee
   );
 
+  const liveExecutorRate =
+    engagement.time_budget.charge_out_rate ||
+    getExecutorRateForTier(engagement.time_budget.executor_tier);
+  const rpg7BenchmarkFee = rpg7.recommendedMinFee;
+  const rpg7FieldworkFeeBudget = Math.round(rpg7BenchmarkFee * 0.7);
+  const rpg7HourBreakdown = calculateHourBudgetBreakdown(
+    rpg7BenchmarkFee,
+    liveExecutorRate
+  );
+  const getBasisRank = (
+    basis: 'Gross Revenue' | 'Total Assets (Excl. Intangibles)' | 'Total Expenses'
+  ): 1 | 2 | null => getRpg7BasisRank(rpg7, basis);
+
   const engTimeEntries = timeEntries.filter(
     (t) => t.engagement_id === engagement.engagement_id
   );
@@ -351,7 +741,7 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
     Math.round(engTimeEntries.reduce((s, e) => s + e.hours, 0) * 10) / 10;
   const actualCost = Math.round(engTimeEntries.reduce((s, e) => s + e.cost_rm, 0));
 
-  const indDeclarations = engagement.independence.declarations || [];
+  const indDeclarations = buildEffectiveIndependenceDeclarations(engagement, roster);
   const confirmedInd = indDeclarations.filter((d) => d.status === 'CONFIRMED').length;
 
   const workingDays = calculateWorkingDaysBetween(
@@ -364,9 +754,15 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
     (s) => s.is_active && (s.roles.includes('REVIEWER') || s.roles.includes('MANAGER'))
   );
 
+  const jobRef = getEngagementJobReference(engagement);
+  const missingAuditFileNumber = isAudit && !engagement.client_info.file_number?.trim();
+  const missingFeeCategory = getSelectedTargetFeeCategories(engagement).length === 0;
+
   const canSubmitValidation =
     Boolean(engagement.client_info.client_name.trim()) &&
     Boolean(engagement.client_info.fye_date) &&
+    !missingAuditFileNumber &&
+    !missingFeeCategory &&
     !isOverCap;
 
   return (
@@ -383,12 +779,16 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
             <ArrowLeft className="h-4 w-4" />
           </button>
           <div>
+            <p className="text-[11px] font-bold uppercase tracking-wide text-[#76ABAE]">
+              {firmEntity.displayWithReg}
+              {firmEntity.credentialLine ? ` · ${firmEntity.credentialLine}` : ''}
+            </p>
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-lg font-bold text-[#303841]">
                 {engagement.client_info.client_name || 'New Engagement Sheet'}
               </h1>
               <span className="font-mono text-xs text-[#76ABAE] font-bold">
-                {engagement.engagement_id}
+                {jobRef}
               </span>
             </div>
             <p className="text-xs text-[#303841]/70">
@@ -411,6 +811,17 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
             </select>
           )}
 
+          {access.canEditDraft && (
+            <button
+              type="button"
+              onClick={handleExplicitSaveDraft}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#76ABAE] bg-[#76ABAE]/15 px-3 py-1.5 text-xs font-semibold text-[#303841] hover:bg-[#76ABAE]/30 whitespace-nowrap"
+            >
+              <Save className="h-3.5 w-3.5 text-[#303841]" />
+              {lastSavedAt ? `Save Draft (Saved ${lastSavedAt})` : 'Save Draft'}
+            </button>
+          )}
+
           {isAudit && (
             <button
               type="button"
@@ -418,20 +829,31 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
               className="inline-flex items-center gap-1.5 rounded-md border border-[#303841]/25 bg-white px-3 py-1.5 text-xs font-semibold text-[#303841] hover:bg-[#EFE8DD] whitespace-nowrap"
             >
               <FileSignature className="h-3.5 w-3.5 text-[#76ABAE]" />
-              Independence ({confirmedInd}/{indDeclarations.length})
+              Independence ({confirmedInd}/{indDeclarations.length} Signed)
             </button>
           )}
 
           <button
             type="button"
-            onClick={() => setShowPdfModal(true)}
+            onClick={() => setPdfModalMode('FEE_COMPUTATION')}
             className="inline-flex items-center gap-1.5 rounded-md bg-[#303841] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#232a31] whitespace-nowrap"
           >
-            <Printer className="h-3.5 w-3.5 text-[#76ABAE]" />
-            Time Cost Sheet PDF
+            <Calculator className="h-3.5 w-3.5 text-[#76ABAE]" />
+            {isAudit ? 'Audit Fee Computation PDF' : 'Fee Computation PDF'}
           </button>
 
-          {engagement.status === 'APPROVED_COMPLETED' && (
+          {isAudit && (
+            <button
+              type="button"
+              onClick={() => setPdfModalMode('TIME_COSTS_SHEET')}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#303841]/30 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#303841] hover:bg-[#EFE8DD] whitespace-nowrap"
+            >
+              <Printer className="h-3.5 w-3.5 text-[#76ABAE]" />
+              Time Costs Sheet PDF
+            </button>
+          )}
+
+          {isAudit && engagement.status === 'APPROVED_COMPLETED' && (
             <button
               type="button"
               onClick={() => setShowLetterModal(true)}
@@ -443,6 +865,132 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
           )}
         </div>
       </div>
+
+      {/* Partner Confirmed & Approved Fees Compact Summary Strip (All Departments) */}
+      {engagement.status === 'APPROVED_COMPLETED' && (() => {
+        const breakdown = getConfirmedFeeBreakdown(engagement);
+        const approvingPartner =
+          engagement.approvals.partner_approver_name ||
+          engagement.team_assignment.partner_name ||
+          'Managing Partner';
+        const approvedTimestamp = engagement.approvals.partner_approved_at
+          ? formatDateDisplay(engagement.approvals.partner_approved_at)
+          : '';
+        const partnerRemarks = engagement.approvals.fee_variance_reason?.trim() || '';
+
+        const renderLineItemValue = (item: (typeof breakdown.items)[number]) => {
+          if (item.decisionMode === 'TO_BE_DECIDED') {
+            return (
+              <span className="inline-flex items-center rounded border border-[#FDE68A] bg-[#FFFBEB] px-1.5 py-0.5 text-[10px] font-semibold text-[#B45309]">
+                To be decided later
+              </span>
+            );
+          }
+          if (item.decisionMode === 'RANGE') {
+            return (
+              <strong className="font-mono font-semibold text-[#1E293B] tabular-nums whitespace-nowrap">
+                {item.displayText}
+              </strong>
+            );
+          }
+          if (item.decisionMode === 'N_A') {
+            return (
+              <span className="inline-flex items-center rounded bg-[#F1F5F9] px-1.5 py-0.5 text-[10px] font-semibold text-[#64748B]">
+                —
+              </span>
+            );
+          }
+          return (
+            <strong className="font-mono font-semibold text-[#1E293B] tabular-nums whitespace-nowrap">
+              {item.displayText}
+            </strong>
+          );
+        };
+
+        return (
+          <div className="rounded-lg border border-[#BBF7D0] border-l-4 border-l-[#15803D] bg-[#F0FDF4] px-4 py-2.5 text-xs text-[#1E293B] shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                <span className="inline-flex items-center gap-1 rounded bg-white border border-[#BBF7D0] px-2 py-0.5 text-[11px] font-bold text-[#15803D]">
+                  <CheckCircle2 className="h-3.5 w-3.5 text-[#15803D]" />
+                  Partner Approved:
+                </span>
+                {breakdown.items.map((item) => (
+                  <React.Fragment key={item.category}>
+                    <span className="text-[#15803D]/30">|</span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="text-[#64748B]">{item.shortLabel}:</span>
+                      {renderLineItemValue(item)}
+                    </span>
+                  </React.Fragment>
+                ))}
+                <span className="text-[#15803D]/30">|</span>
+                <span className="inline-flex items-center gap-1 rounded border border-[#FF5722]/35 bg-[#FFF5F2] px-2 py-0.5">
+                  <span className="font-semibold text-[#303841]">Total Confirmed:</span>
+                  <strong className="font-mono font-bold text-[#FF5722] tabular-nums whitespace-nowrap">
+                    {breakdown.totalConfirmedDisplay}
+                  </strong>
+                </span>
+              </div>
+              <span className="text-[11px] text-[#303841]/75 whitespace-nowrap">
+                Approved by <strong className="text-[#303841]">{approvingPartner}</strong>
+                {approvedTimestamp ? ` (${approvedTimestamp})` : ''}
+              </span>
+            </div>
+            {partnerRemarks && (
+              <p className="mt-1.5 border-t border-[#76ABAE]/20 pt-1 text-[11px] text-[#303841]/75">
+                <span className="font-semibold text-[#303841]">Remarks:</span> {partnerRemarks}
+              </p>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* Approver Edit Mode Banner (Level 1 Manager & Level 2 Partner during pending review) */}
+      {access.canEditAsApprover && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#76ABAE] bg-[#76ABAE]/15 px-5 py-3.5 text-xs text-[#303841]">
+          <div className="flex items-start gap-2.5">
+            <Edit3 className="h-4 w-4 text-[#303841] shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold text-[#303841]">
+                Approver Edit Mode Active — You may correct any inaccurate figures before approving
+              </p>
+              <p className="mt-0.5 text-[11px] text-[#303841]/75">
+                {pendingAmendments.length > 0
+                  ? `${pendingAmendments.length} unsaved field amendment${
+                      pendingAmendments.length === 1 ? '' : 's'
+                    } ready — MIA RPG 7 benchmarks, YoY variances, and allowable hours update live.`
+                  : amendmentsSavedAt
+                  ? `Amendments saved at ${amendmentsSavedAt} to the Approval & Amendment History Log.`
+                  : 'All profile, comparative financial, prior fee, quotation, and budget fields are unlocked for direct correction during review.'}
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {pendingAmendments.length > 0 && approverBaseline && (
+              <button
+                type="button"
+                onClick={() => onUpdateEngagement(structuredClone(approverBaseline))}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#303841]/25 bg-white px-3 py-1.5 text-xs font-semibold text-[#303841] hover:bg-[#EFE8DD] whitespace-nowrap"
+              >
+                <RotateCcw className="h-3.5 w-3.5 text-[#FF5722]" />
+                Discard Unsaved
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={pendingAmendments.length === 0}
+              onClick={handleSaveApproverAmendmentsClick}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#303841] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#232a31] disabled:opacity-45 whitespace-nowrap"
+            >
+              <Save className="h-3.5 w-3.5 text-[#76ABAE]" />
+              {pendingAmendments.length > 0
+                ? `Save Amendments (${pendingAmendments.length})`
+                : 'Save Amendments'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Returned Banner */}
       {(engagement.status === 'RETURNED_BY_LEVEL_1' ||
@@ -464,23 +1012,58 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
           </div>
         )}
 
-      {/* 01. Client Profile, Financials, PY Fees & Quotation (8 Core Fields) */}
+      {/* Job Commencement Profile (Client & Engagement Metadata Only) */}
       <section className="rounded-lg border border-[#303841]/15 bg-white overflow-hidden">
-        <div className="bg-[#303841] px-6 py-3.5 text-white flex items-center justify-between">
-          <h2 className="text-sm font-bold">
-            01. Job Commencement Profile &amp; Comparative Financials
-          </h2>
-          <span className="font-mono text-xs text-[#76ABAE] tabular-nums">
-            RPG 7 Min: {formatRM(rpg7.highestBenchmark.recommendedFee)}
-          </span>
+        <div className="bg-[#303841] px-6 py-3.5 text-white flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-bold">
+              {isAudit ? 'Job Commencement Profile' : 'Client Profile'}
+            </h2>
+            <p className="text-[11px] text-[#EFE8DD]/75">
+              {firmEntity.displayWithReg} · {getDepartmentLabel(engagement.department)} Department
+            </p>
+          </div>
+          {isAudit && (
+            <span className="font-mono text-xs text-[#76ABAE] tabular-nums">
+              Job Ref: {jobRef}
+            </span>
+          )}
         </div>
 
         <div className="p-6 space-y-5">
-          {/* Items 1 & 2 */}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-4">
+          {/* Client Name & FYE (+ Audit-Only File Number) */}
+          <div className={`grid grid-cols-1 gap-4 ${isAudit ? 'sm:grid-cols-6' : 'sm:grid-cols-4'}`}>
+            {isAudit && (
+              <div>
+                <label className="block text-xs font-semibold text-[#303841]">
+                  File Number *
+                </label>
+                <input
+                  type="text"
+                  required
+                  disabled={readOnly}
+                  value={engagement.client_info.file_number || ''}
+                  onChange={(e) =>
+                    onUpdateEngagement({
+                      ...engagement,
+                      client_info: {
+                        ...engagement.client_info,
+                        file_number: e.target.value,
+                      },
+                    })
+                  }
+                  placeholder=""
+                  className="mt-1 w-full rounded-md border border-[#303841]/25 px-3 py-2 font-mono text-xs uppercase text-[#303841] disabled:bg-[#EFE8DD]/40"
+                />
+                <p className="mt-1 font-mono text-[10px] text-[#76ABAE] tabular-nums">
+                  Job Ref: <strong>{jobRef}</strong>
+                </p>
+              </div>
+            )}
+
             <div className="sm:col-span-2">
               <label className="block text-xs font-semibold text-[#303841]">
-                1. Company&apos;s Name *
+                Company&apos;s Name *
               </label>
               <input
                 type="text"
@@ -497,9 +1080,9 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
               />
             </div>
 
-            <div>
+            <div className={isAudit ? 'sm:col-span-1' : ''}>
               <label className="block text-xs font-semibold text-[#303841]">
-                2. Financial Year End (FYE) *
+                Financial Year End (FYE) *
               </label>
               <input
                 type="date"
@@ -515,9 +1098,9 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
               />
             </div>
 
-            <div>
+            <div className={isAudit ? 'sm:col-span-2' : ''}>
               <label className="block text-xs font-semibold text-[#303841]">
-                Registration / Industry
+                Industry Classification
               </label>
               <select
                 disabled={readOnly}
@@ -539,274 +1122,1108 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
             </div>
           </div>
 
-          {/* Items 3, 4, 5 — Comparative Financials */}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            {/* 3. Revenue */}
-            <div className="rounded-md border border-[#EFE8DD] bg-[#EFE8DD]/25 p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between text-xs font-bold text-[#303841]">
-                <span>3. Total Revenue</span>
-                <span className="font-mono text-[#76ABAE] tabular-nums">
-                  YoY {formatPercent(calculateYoYPercent(engagement.financials.cy_revenue, engagement.financials.py_revenue))}
-                </span>
+          {/* All Departments (Audit, Accounts & Finance): Multi-Select Fee Type to be Confirmed * (5 Options) */}
+          {(() => {
+            const selectedCategories = getSelectedTargetFeeCategories(engagement);
+            return (
+              <div className="space-y-2.5 rounded-md border border-[#303841]/15 bg-[#EFE8DD]/25 px-4 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-[#303841]">
+                      Fee Type to be Confirmed *
+                    </p>
+                    <p className="text-[11px] text-[#303841]/65">
+                      Specify which fee(s) the Level 2 Partner needs to confirm (select one or more).
+                    </p>
+                  </div>
+                  <span
+                    className={`font-mono text-[10px] font-semibold ${
+                      selectedCategories.length > 0 ? 'text-[#76ABAE]' : 'text-[#FF5722]'
+                    }`}
+                  >
+                    {selectedCategories.length} selected
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  {TARGET_FEE_CATEGORY_OPTIONS.map((opt) => {
+                    const isChecked = selectedCategories.includes(opt.value);
+                    return (
+                      <label
+                        key={opt.value}
+                        className={`inline-flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                          readOnly ? 'cursor-not-allowed opacity-75' : 'cursor-pointer'
+                        } ${
+                          isChecked
+                            ? 'border-[#76ABAE] bg-[#76ABAE]/15 text-[#303841]'
+                            : 'border-[#303841]/20 bg-white text-[#303841]/80 hover:bg-[#EFE8DD]/40'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          disabled={readOnly}
+                          checked={isChecked}
+                          onChange={() => {
+                            if (readOnly) return;
+                            const nextCategories = sortTargetFeeCategories(
+                              isChecked
+                                ? selectedCategories.filter((c) => c !== opt.value)
+                                : [...selectedCategories, opt.value]
+                            );
+                            const primaryFallback =
+                              nextCategories.find(
+                                (c) => c === 'AUDIT_FEE' || c === 'COMPILATION_FEE'
+                              ) ?? nextCategories[0];
+                            onUpdateEngagement({
+                              ...engagement,
+                              client_info: {
+                                ...engagement.client_info,
+                                target_fee_categories: nextCategories,
+                                target_fee_category: primaryFallback,
+                              },
+                            });
+                          }}
+                          className="h-3.5 w-3.5 rounded border-[#303841]/35 accent-[#303841]"
+                        />
+                        <span>{opt.label}</span>
+                      </label>
+                    );
+                  })}
+                </div>
               </div>
-              <div>
-                <label className="block text-[11px] text-[#303841]/70">Current Year (CY RM)</label>
-                <input
-                  type="number"
-                  min={0}
-                  disabled={readOnly}
-                  value={engagement.financials.cy_revenue}
-                  onChange={(e) =>
-                    onUpdateEngagement({
-                      ...engagement,
-                      financials: {
-                        ...engagement.financials,
-                        cy_revenue: Math.max(0, Number(e.target.value) || 0),
-                      },
-                    })
-                  }
-                  className="mt-0.5 w-full rounded border border-[#303841]/20 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums"
-                />
+            );
+          })()}
+
+          {/* Audit-Only Letter of Proposed Audit Fee Client Details (Editable by Audit Engagement Team before submission) */}
+          {isAudit && (
+            <div className="grid grid-cols-1 gap-4 rounded-md border border-[#EFE8DD] bg-[#EFE8DD]/20 p-4 sm:grid-cols-12">
+              <div className="sm:col-span-5 space-y-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#303841]">
+                    Company Registration Number
+                  </label>
+                  <input
+                    type="text"
+                    disabled={!access.canEditAuditLetterDetails}
+                    value={engagement.client_info.registration_no || ''}
+                    onChange={(e) =>
+                      onUpdateEngagement({
+                        ...engagement,
+                        client_info: {
+                          ...engagement.client_info,
+                          registration_no: e.target.value,
+                        },
+                      })
+                    }
+                    placeholder="e.g. 201501009311 (1134643-W)"
+                    className="mt-1 w-full rounded-md border border-[#303841]/25 bg-white px-3 py-2 font-mono text-xs text-[#303841] disabled:bg-[#EFE8DD]/40"
+                  />
+                  <p className="mt-1 text-[10px] text-[#303841]/60">
+                    Inserted as &ldquo;Company No.:&rdquo; in Proposed Audit Fee Letter.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-[#303841]">
+                    Year Started Handling Audit
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={4}
+                    disabled={!access.canEditAuditLetterDetails}
+                    value={engagement.client_info.audit_start_year || ''}
+                    onChange={(e) =>
+                      onUpdateEngagement({
+                        ...engagement,
+                        client_info: {
+                          ...engagement.client_info,
+                          audit_start_year: e.target.value.replace(/[^0-9]/g, '').slice(0, 4),
+                        },
+                      })
+                    }
+                    placeholder="e.g. 2019"
+                    className="mt-1 w-full rounded-md border border-[#303841]/25 bg-white px-3 py-2 font-mono text-xs tabular-nums text-[#303841] disabled:bg-[#EFE8DD]/40"
+                  />
+                  <p className="mt-1 text-[10px] text-[#303841]/60">
+                    Populates &ldquo;since year [Year]&rdquo; in letter paragraph 3.
+                  </p>
+                </div>
               </div>
-              <div>
-                <label className="block text-[11px] text-[#303841]/70">
-                  Prior Year (PY RM) {engagement.prior_fees.newly_incorporated && '(Optional — New Co.)'}
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  disabled={readOnly}
-                  value={engagement.financials.py_revenue}
-                  onChange={(e) =>
-                    onUpdateEngagement({
-                      ...engagement,
-                      financials: {
-                        ...engagement.financials,
-                        py_revenue: Math.max(0, Number(e.target.value) || 0),
-                      },
-                    })
-                  }
-                  className="mt-0.5 w-full rounded border border-[#303841]/20 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums"
-                />
+
+              <div className="sm:col-span-7">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-semibold text-[#303841]">
+                    Company&apos;s Address
+                  </label>
+                  <span className="text-[10px] text-[#303841]/60">
+                    Non-empty lines appear sequentially in the fee letter
+                  </span>
+                </div>
+                <div className="mt-1.5 space-y-2">
+                  {[
+                    {
+                      idx: 0 as const,
+                      label: 'Address Line 1',
+                      placeholder: 'Unit / Lot / Street address',
+                    },
+                    {
+                      idx: 1 as const,
+                      label: 'Address Line 2',
+                      placeholder: 'Taman / Industrial Park / Building',
+                    },
+                    {
+                      idx: 2 as const,
+                      label: 'Address Line 3',
+                      placeholder: 'Postcode & City, State',
+                    },
+                    {
+                      idx: 3 as const,
+                      label: 'Address Line 4',
+                      placeholder: '',
+                    },
+                  ].map((field) => (
+                    <div key={field.label} className="flex items-center gap-2.5">
+                      <label className="w-24 shrink-0 text-[11px] font-semibold text-[#303841]/75">
+                        {field.label}
+                      </label>
+                      <input
+                        type="text"
+                        aria-label={field.label}
+                        disabled={!access.canEditAuditLetterDetails}
+                        value={addressLines[field.idx]}
+                        onChange={(e) => handleAddressLineChange(field.idx, e.target.value)}
+                        placeholder={field.placeholder}
+                        className="w-full rounded-md border border-[#303841]/25 bg-white px-3 py-1.5 text-xs text-[#303841] disabled:bg-[#EFE8DD]/40"
+                      />
+                    </div>
+                  ))}
+                </div>
               </div>
             </div>
+          )}
+        </div>
+      </section>
 
-            {/* 4. Assets */}
-            <div className="rounded-md border border-[#EFE8DD] bg-[#EFE8DD]/25 p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between text-xs font-bold text-[#303841]">
-                <span>4. Total Assets (Excl. Intangibles)</span>
-                <span className="font-mono text-[#76ABAE] tabular-nums">
-                  YoY {formatPercent(calculateYoYPercent(engagement.financials.cy_assets, engagement.financials.py_assets))}
-                </span>
-              </div>
-              <div>
-                <label className="block text-[11px] text-[#303841]/70">Current Year (CY RM)</label>
-                <input
-                  type="number"
-                  min={0}
-                  disabled={readOnly}
-                  value={engagement.financials.cy_assets}
-                  onChange={(e) =>
-                    onUpdateEngagement({
-                      ...engagement,
-                      financials: {
-                        ...engagement.financials,
-                        cy_assets: Math.max(0, Number(e.target.value) || 0),
-                      },
-                    })
-                  }
-                  className="mt-0.5 w-full rounded border border-[#303841]/20 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-[#303841]/70">
-                  Prior Year (PY RM) {engagement.prior_fees.newly_incorporated && '(Optional)'}
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  disabled={readOnly}
-                  value={engagement.financials.py_assets}
-                  onChange={(e) =>
-                    onUpdateEngagement({
-                      ...engagement,
-                      financials: {
-                        ...engagement.financials,
-                        py_assets: Math.max(0, Number(e.target.value) || 0),
-                      },
-                    })
-                  }
-                  className="mt-0.5 w-full rounded border border-[#303841]/20 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums"
-                />
-              </div>
+      {/* Comparative Financials & Supporting Documents (Merged Side-by-Side Tables + Uploads + Benchmark) */}
+      <section className="rounded-lg border border-[#303841]/15 bg-white overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-[#303841] px-6 py-3.5 text-white">
+          <div>
+            <h2 className="text-sm font-bold">
+              Comparative Financials &amp; Supporting Documents
+            </h2>
+            <p className="text-xs text-[#EFE8DD]/75">
+              Enter comparative financials &amp; prior fees alongside supporting uploads, or extract directly with AI Auto-Fill ·{' '}
+              <span className="inline-flex items-center gap-1.5 font-mono text-[#76ABAE] font-semibold">
+                <span>RPG 7 Min: {formatRM(rpg7BenchmarkFee)}</span>
+                {rpg7.isMinFloorApplied && (
+                  <span className="inline-flex items-center rounded border border-[#FDE68A] bg-[#FFFBEB] px-1.5 py-0.5 font-sans text-[9px] font-semibold uppercase tracking-wide text-[#B45309]">
+                    Min RM 800 Floor
+                  </span>
+                )}
+              </span>
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={readOnly || isExtracting || engagement.documents.length === 0}
+            onClick={() => handleAiAutoFill()}
+            className="inline-flex items-center gap-1.5 rounded-md bg-[#FF5722] px-4 py-2 text-xs font-semibold text-white hover:bg-[#e64a19] disabled:opacity-45 whitespace-nowrap shadow-sm"
+          >
+            <Sparkles className="h-3.5 w-3.5 text-[#EFE8DD]" />
+            {isExtracting ? 'Extracting with Gemini 2.5 Flash...' : 'AI Auto-Fill from Uploaded Documents'}
+          </button>
+        </div>
+
+        <div className="p-6 space-y-6">
+          {extractNotes && (
+            <div className="rounded-md border border-[#76ABAE]/45 bg-[#76ABAE]/10 p-3 text-xs text-[#303841]">
+              <strong>AI Extraction Note:</strong> {extractNotes}
+            </div>
+          )}
+
+          {extractError && (
+            <div className="rounded-md border border-[#FF5722]/45 bg-[#FF5722]/10 p-3 text-xs text-[#303841]">
+              {extractError}
+            </div>
+          )}
+
+          {/* Part A — Financial Figures Side-by-Side Table + Client's Financial Statements Upload */}
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-bold uppercase tracking-wide text-[#303841]">
+                Part A — Comparative Financial Figures
+              </h3>
+              <span className="text-[11px] text-[#303841]/60">
+                Figures exclude goodwill/intangibles (Assets) and cost of sales (OpEx)
+              </span>
             </div>
 
-            {/* 5. Operating Expenses */}
-            <div className="rounded-md border border-[#EFE8DD] bg-[#EFE8DD]/25 p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between text-xs font-bold text-[#303841]">
-                <span>5. Total Operating Expenses</span>
-                <span className="font-mono text-[#76ABAE] tabular-nums">
-                  YoY {formatPercent(calculateYoYPercent(engagement.financials.cy_expenses, engagement.financials.py_expenses))}
-                </span>
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 items-stretch">
+              {/* Left Side: 5-Column Financial Table */}
+              <div className="lg:col-span-8 overflow-x-auto rounded-md border border-[#E2DDD5]">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="bg-[#F8F6F2] text-[#303841] border-b border-[#E2DDD5]">
+                      <th className="px-3.5 py-2.5 text-left font-bold min-w-[165px]">
+                        Description
+                      </th>
+                      <th className="px-2 py-2.5 text-right font-bold w-28">
+                        Current Year (CY RM)
+                      </th>
+                      <th className="px-2 py-2.5 text-right font-bold w-28">
+                        Prior Year (PY RM)
+                      </th>
+                      <th className="px-2.5 py-2.5 text-right font-bold w-32">
+                        Increase / (Decrease)
+                      </th>
+                      <th className="px-3 py-2.5 text-right font-bold w-32">
+                        RPG 7 Benchmark (RM)
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E2DDD5]">
+                    {/* Row 3: Total Revenue */}
+                    {(() => {
+                      const revVar = calculateFinancialVariance(
+                        engagement.financials.cy_revenue,
+                        engagement.financials.py_revenue
+                      );
+                      const revRank = getBasisRank('Gross Revenue');
+                      return (
+                        <tr className="hover:bg-[#EFE8DD]/15">
+                          <td className="px-3.5 py-3 align-top">
+                            <p className="font-bold text-[#303841]">Total Revenue</p>
+                          </td>
+                          <td className="px-2 py-3 align-top">
+                            <input
+                              type="number"
+                              min={0}
+                              disabled={readOnly}
+                              aria-label="Total Revenue Current Year (CY RM)"
+                              value={engagement.financials.cy_revenue}
+                              onChange={(e) =>
+                                onUpdateEngagement(
+                                  recalcWithBudget({
+                                    ...engagement,
+                                    financials: {
+                                      ...engagement.financials,
+                                      cy_revenue: Math.max(0, Number(e.target.value) || 0),
+                                    },
+                                  })
+                                )
+                              }
+                              className="w-full rounded border border-[#303841]/25 bg-white px-2 py-1.5 text-right font-mono text-xs tabular-nums disabled:bg-[#EFE8DD]/40"
+                            />
+                          </td>
+                          <td className="px-2 py-3 align-top">
+                            <input
+                              type="number"
+                              min={0}
+                              disabled={readOnly}
+                              aria-label="Total Revenue Prior Year (PY RM)"
+                              value={engagement.financials.py_revenue}
+                              onChange={(e) =>
+                                onUpdateEngagement(
+                                  recalcWithBudget({
+                                    ...engagement,
+                                    financials: {
+                                      ...engagement.financials,
+                                      py_revenue: Math.max(0, Number(e.target.value) || 0),
+                                    },
+                                  })
+                                )
+                              }
+                              className="w-full rounded border border-[#303841]/25 bg-white px-2 py-1.5 text-right font-mono text-xs tabular-nums disabled:bg-[#EFE8DD]/40"
+                            />
+                            {engagement.prior_fees.newly_incorporated && (
+                              <p className="mt-1 text-right text-[10px] text-[#303841]/55">
+                                Optional — New Co.
+                              </p>
+                            )}
+                          </td>
+                          <td className="px-2.5 py-3 align-top text-right font-mono tabular-nums">
+                            <p
+                              className={`text-xs font-bold whitespace-nowrap ${
+                                revVar.direction === 'INCREASE'
+                                  ? 'text-[#15803D]'
+                                  : revVar.direction === 'DECREASE'
+                                  ? 'text-[#B91C1C]'
+                                  : 'text-[#64748B]'
+                              }`}
+                            >
+                              {revVar.rmText}
+                            </p>
+                            <p
+                              className={`text-[10px] font-semibold whitespace-nowrap ${
+                                revVar.direction === 'INCREASE'
+                                  ? 'text-[#15803D]'
+                                  : revVar.direction === 'DECREASE'
+                                  ? 'text-[#B91C1C]'
+                                  : 'text-[#64748B]'
+                              }`}
+                            >
+                              {revVar.pctText}
+                            </p>
+                          </td>
+                          <td className="px-3 py-3 align-top text-right font-mono tabular-nums">
+                            <div className="flex flex-col items-end gap-1">
+                              <span className="text-xs font-bold text-[#1E293B] whitespace-nowrap">
+                                {formatRM(rpg7.revenue.recommendedFee)}
+                              </span>
+                              <div className="flex flex-wrap items-center justify-end gap-1">
+                                {rpg7.revenue.isMinFloorApplied && (
+                                  <span className="inline-flex items-center rounded border border-[#FDE68A] bg-[#FFFBEB] px-1.5 py-0.5 font-sans text-[9px] font-semibold text-[#B45309] whitespace-nowrap">
+                                    Min RM 800 Floor
+                                  </span>
+                                )}
+                                {revRank && (
+                                  <span
+                                    className={`inline-flex items-center rounded px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider ${
+                                      revRank === 1
+                                        ? 'border border-[#FF5722]/40 bg-[#FFF5F2] text-[#FF5722]'
+                                        : 'border border-[#76ABAE]/45 bg-[#76ABAE]/15 text-[#303841]'
+                                    }`}
+                                  >
+                                    TOP {revRank}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })()}
+
+                    {/* Row 4: Total Assets (Excl. Intangibles) */}
+                    {(() => {
+                      const assetsVar = calculateFinancialVariance(
+                        engagement.financials.cy_assets,
+                        engagement.financials.py_assets
+                      );
+                      const assetsRank = getBasisRank('Total Assets (Excl. Intangibles)');
+                      return (
+                        <tr className="hover:bg-[#EFE8DD]/15">
+                          <td className="px-3.5 py-3 align-top">
+                            <p className="font-bold text-[#303841]">
+                              Total Assets (Excl. Intangibles)
+                            </p>
+                          </td>
+                          <td className="px-2 py-3 align-top">
+                            <input
+                              type="number"
+                              min={0}
+                              disabled={readOnly}
+                              aria-label="Total Assets Current Year (CY RM)"
+                              value={engagement.financials.cy_assets}
+                              onChange={(e) =>
+                                onUpdateEngagement(
+                                  recalcWithBudget({
+                                    ...engagement,
+                                    financials: {
+                                      ...engagement.financials,
+                                      cy_assets: Math.max(0, Number(e.target.value) || 0),
+                                    },
+                                  })
+                                )
+                              }
+                              className="w-full rounded border border-[#303841]/25 bg-white px-2 py-1.5 text-right font-mono text-xs tabular-nums disabled:bg-[#EFE8DD]/40"
+                            />
+                          </td>
+                          <td className="px-2 py-3 align-top">
+                            <input
+                              type="number"
+                              min={0}
+                              disabled={readOnly}
+                              aria-label="Total Assets Prior Year (PY RM)"
+                              value={engagement.financials.py_assets}
+                              onChange={(e) =>
+                                onUpdateEngagement(
+                                  recalcWithBudget({
+                                    ...engagement,
+                                    financials: {
+                                      ...engagement.financials,
+                                      py_assets: Math.max(0, Number(e.target.value) || 0),
+                                    },
+                                  })
+                                )
+                              }
+                              className="w-full rounded border border-[#303841]/25 bg-white px-2 py-1.5 text-right font-mono text-xs tabular-nums disabled:bg-[#EFE8DD]/40"
+                            />
+                            {engagement.prior_fees.newly_incorporated && (
+                              <p className="mt-1 text-right text-[10px] text-[#303841]/55">
+                                Optional — New Co.
+                              </p>
+                            )}
+                          </td>
+                          <td className="px-2.5 py-3 align-top text-right font-mono tabular-nums">
+                            <p
+                              className={`text-xs font-bold whitespace-nowrap ${
+                                assetsVar.direction === 'INCREASE'
+                                  ? 'text-[#15803D]'
+                                  : assetsVar.direction === 'DECREASE'
+                                  ? 'text-[#B91C1C]'
+                                  : 'text-[#64748B]'
+                              }`}
+                            >
+                              {assetsVar.rmText}
+                            </p>
+                            <p
+                              className={`text-[10px] font-semibold whitespace-nowrap ${
+                                assetsVar.direction === 'INCREASE'
+                                  ? 'text-[#15803D]'
+                                  : assetsVar.direction === 'DECREASE'
+                                  ? 'text-[#B91C1C]'
+                                  : 'text-[#64748B]'
+                              }`}
+                            >
+                              {assetsVar.pctText}
+                            </p>
+                          </td>
+                          <td className="px-3 py-3 align-top text-right font-mono tabular-nums">
+                            <div className="flex flex-col items-end gap-1">
+                              <span className="text-xs font-bold text-[#1E293B] whitespace-nowrap">
+                                {formatRM(rpg7.assets.recommendedFee)}
+                              </span>
+                              <div className="flex flex-wrap items-center justify-end gap-1">
+                                {rpg7.assets.isMinFloorApplied && (
+                                  <span className="inline-flex items-center rounded border border-[#FDE68A] bg-[#FFFBEB] px-1.5 py-0.5 font-sans text-[9px] font-semibold text-[#B45309] whitespace-nowrap">
+                                    Min RM 800 Floor
+                                  </span>
+                                )}
+                                {assetsRank && (
+                                  <span
+                                    className={`inline-flex items-center rounded px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider ${
+                                      assetsRank === 1
+                                        ? 'border border-[#FF5722]/40 bg-[#FFF5F2] text-[#FF5722]'
+                                        : 'border border-[#76ABAE]/45 bg-[#76ABAE]/15 text-[#303841]'
+                                    }`}
+                                  >
+                                    TOP {assetsRank}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })()}
+
+                    {/* Row 5: Total Expenses */}
+                    {(() => {
+                      const opexVar = calculateFinancialVariance(
+                        engagement.financials.cy_expenses,
+                        engagement.financials.py_expenses
+                      );
+                      const opexRank = getBasisRank('Total Expenses');
+                      return (
+                        <tr className="hover:bg-[#EFE8DD]/15">
+                          <td className="px-3.5 py-3 align-top">
+                            <p className="font-bold text-[#303841]">
+                              Total Expenses
+                            </p>
+                          </td>
+                          <td className="px-2 py-3 align-top">
+                            <input
+                              type="number"
+                              min={0}
+                              disabled={readOnly}
+                              aria-label="Total Expenses Current Year (CY RM)"
+                              value={engagement.financials.cy_expenses}
+                              onChange={(e) =>
+                                onUpdateEngagement(
+                                  recalcWithBudget({
+                                    ...engagement,
+                                    financials: {
+                                      ...engagement.financials,
+                                      cy_expenses: Math.max(0, Number(e.target.value) || 0),
+                                    },
+                                  })
+                                )
+                              }
+                              className="w-full rounded border border-[#303841]/25 bg-white px-2 py-1.5 text-right font-mono text-xs tabular-nums disabled:bg-[#EFE8DD]/40"
+                            />
+                          </td>
+                          <td className="px-2 py-3 align-top">
+                            <input
+                              type="number"
+                              min={0}
+                              disabled={readOnly}
+                              aria-label="Total Expenses Prior Year (PY RM)"
+                              value={engagement.financials.py_expenses}
+                              onChange={(e) =>
+                                onUpdateEngagement(
+                                  recalcWithBudget({
+                                    ...engagement,
+                                    financials: {
+                                      ...engagement.financials,
+                                      py_expenses: Math.max(0, Number(e.target.value) || 0),
+                                    },
+                                  })
+                                )
+                              }
+                              className="w-full rounded border border-[#303841]/25 bg-white px-2 py-1.5 text-right font-mono text-xs tabular-nums disabled:bg-[#EFE8DD]/40"
+                            />
+                            {engagement.prior_fees.newly_incorporated && (
+                              <p className="mt-1 text-right text-[10px] text-[#303841]/55">
+                                Optional — New Co.
+                              </p>
+                            )}
+                          </td>
+                          <td className="px-2.5 py-3 align-top text-right font-mono tabular-nums">
+                            <p
+                              className={`text-xs font-bold whitespace-nowrap ${
+                                opexVar.direction === 'INCREASE'
+                                  ? 'text-[#15803D]'
+                                  : opexVar.direction === 'DECREASE'
+                                  ? 'text-[#B91C1C]'
+                                  : 'text-[#64748B]'
+                              }`}
+                            >
+                              {opexVar.rmText}
+                            </p>
+                            <p
+                              className={`text-[10px] font-semibold whitespace-nowrap ${
+                                opexVar.direction === 'INCREASE'
+                                  ? 'text-[#15803D]'
+                                  : opexVar.direction === 'DECREASE'
+                                  ? 'text-[#B91C1C]'
+                                  : 'text-[#64748B]'
+                              }`}
+                            >
+                              {opexVar.pctText}
+                            </p>
+                          </td>
+                          <td className="px-3 py-3 align-top text-right font-mono tabular-nums">
+                            <div className="flex flex-col items-end gap-1">
+                              <span className="text-xs font-bold text-[#1E293B] whitespace-nowrap">
+                                {formatRM(rpg7.expenses.recommendedFee)}
+                              </span>
+                              <div className="flex flex-wrap items-center justify-end gap-1">
+                                {rpg7.expenses.isMinFloorApplied && (
+                                  <span className="inline-flex items-center rounded border border-[#FDE68A] bg-[#FFFBEB] px-1.5 py-0.5 font-sans text-[9px] font-semibold text-[#B45309] whitespace-nowrap">
+                                    Min RM 800 Floor
+                                  </span>
+                                )}
+                                {opexRank && (
+                                  <span
+                                    className={`inline-flex items-center rounded px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider ${
+                                      opexRank === 1
+                                        ? 'border border-[#FF5722]/40 bg-[#FFF5F2] text-[#FF5722]'
+                                        : 'border border-[#76ABAE]/45 bg-[#76ABAE]/15 text-[#303841]'
+                                    }`}
+                                  >
+                                    TOP {opexRank}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })()}
+                  </tbody>
+                </table>
               </div>
-              <div>
-                <label className="block text-[11px] text-[#303841]/70">Current Year (CY RM)</label>
-                <input
-                  type="number"
-                  min={0}
-                  disabled={readOnly}
-                  value={engagement.financials.cy_expenses}
-                  onChange={(e) =>
-                    onUpdateEngagement({
-                      ...engagement,
-                      financials: {
-                        ...engagement.financials,
-                        cy_expenses: Math.max(0, Number(e.target.value) || 0),
-                      },
-                    })
+
+              {/* Right Side: Client's Financial Statements Upload Box */}
+              <div
+                onDragOver={(e) => {
+                  if (!readOnly) e.preventDefault();
+                }}
+                onDrop={(e) => {
+                  if (readOnly) return;
+                  e.preventDefault();
+                  if (e.dataTransfer.files?.length) {
+                    uploadFilesWithCategory(e.dataTransfer.files, 'CY_DRAFT_FS');
                   }
-                  className="mt-0.5 w-full rounded border border-[#303841]/20 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-[#303841]/70">
-                  Prior Year (PY RM) {engagement.prior_fees.newly_incorporated && '(Optional)'}
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  disabled={readOnly}
-                  value={engagement.financials.py_expenses}
-                  onChange={(e) =>
-                    onUpdateEngagement({
-                      ...engagement,
-                      financials: {
-                        ...engagement.financials,
-                        py_expenses: Math.max(0, Number(e.target.value) || 0),
-                      },
-                    })
-                  }
-                  className="mt-0.5 w-full rounded border border-[#303841]/20 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums"
-                />
+                }}
+                className="lg:col-span-4 flex flex-col justify-between rounded-md border border-dashed border-[#76ABAE]/70 bg-white/80 p-4 space-y-3"
+              >
+                <div className="space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-bold text-[#303841]">
+                        Client&apos;s Financial Statements
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-[#303841]/65">
+                        Trial Balance, SOFP, SOCI, Draft FS, Audited FS (PDF, Word, Excel, CSV, or Image)
+                      </p>
+                    </div>
+                    {engagement.documents.some((d) => FS_DOC_CATEGORIES.includes(d.category)) && (
+                      <button
+                        type="button"
+                        disabled={readOnly || isExtracting}
+                        onClick={() =>
+                          handleAiAutoFill(
+                            engagement.documents.filter((d) =>
+                              FS_DOC_CATEGORIES.includes(d.category)
+                            )
+                          )
+                        }
+                        className="inline-flex items-center gap-1 rounded bg-[#76ABAE] px-2.5 py-1 text-[11px] font-semibold text-[#303841] hover:bg-[#66989b] disabled:opacity-45 whitespace-nowrap shrink-0"
+                      >
+                        <Sparkles className="h-3 w-3" />
+                        {isExtracting ? 'Extracting...' : 'AI Auto-Fill CY/PY'}
+                      </button>
+                    )}
+                  </div>
+
+                  <label
+                    className={`inline-flex w-full items-center justify-center gap-1.5 rounded border border-[#303841]/30 bg-[#EFE8DD]/45 px-3 py-2 text-[11px] font-semibold text-[#303841] ${
+                      readOnly ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer hover:bg-[#EFE8DD]'
+                    }`}
+                  >
+                    <Upload className="h-3.5 w-3.5 text-[#76ABAE]" />
+                    Upload Financial Statements
+                    <input
+                      type="file"
+                      multiple
+                      disabled={readOnly}
+                      accept=".pdf,.doc,.docx,.xlsx,.xls,.csv,.jpg,.jpeg,.png,.webp,.txt"
+                      onChange={(e) => {
+                        if (e.target.files?.length) {
+                          uploadFilesWithCategory(e.target.files, 'CY_DRAFT_FS');
+                        }
+                        e.target.value = '';
+                      }}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+
+                {engagement.documents.filter((d) => FS_DOC_CATEGORIES.includes(d.category))
+                  .length > 0 ? (
+                  <div className="divide-y divide-[#EFE8DD] rounded border border-[#EFE8DD] bg-white max-h-44 overflow-y-auto">
+                    {engagement.documents
+                      .filter((d) => FS_DOC_CATEGORIES.includes(d.category))
+                      .map((doc) =>
+                        renderDocumentChip(doc, {
+                          badgeOverride: 'Financial Statements',
+                        })
+                      )}
+                  </div>
+                ) : (
+                  <div className="rounded border border-dashed border-[#303841]/20 bg-[#EFE8DD]/15 px-3 py-3 text-center text-[11px] text-[#303841]/55">
+                    Drop financial statements here or click Upload Financial Statements.
+                  </div>
+                )}
               </div>
             </div>
           </div>
 
-          {/* Items 6 & 7 — Prior Fees with Newly Incorporated & External Tax Toggles */}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div className="rounded-md border border-[#EFE8DD] p-3.5 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <label className="text-xs font-bold text-[#303841]">
-                  6. Last Year {isAudit ? 'Audit' : 'Service'} Fee (RM)
-                </label>
-                <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#76ABAE] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    disabled={readOnly}
-                    checked={engagement.prior_fees.newly_incorporated}
-                    onChange={(e) => {
-                      const isNew = e.target.checked;
-                      onUpdateEngagement(
-                        recalcWithBudget({
-                          ...engagement,
-                          prior_fees: {
-                            ...engagement.prior_fees,
-                            newly_incorporated: isNew,
-                            py_audit_fee: isNew ? 0 : engagement.prior_fees.py_audit_fee,
-                          },
-                        })
-                      );
-                    }}
-                    className="accent-[#76ABAE]"
-                  />
-                  Newly Incorporated Company (N/A RM 0)
-                </label>
-              </div>
-              <input
-                type="number"
-                min={0}
-                disabled={readOnly || engagement.prior_fees.newly_incorporated}
-                value={
-                  engagement.prior_fees.newly_incorporated
-                    ? 0
-                    : engagement.prior_fees.py_audit_fee
-                }
-                onChange={(e) =>
-                  onUpdateEngagement(
-                    recalcWithBudget({
-                      ...engagement,
-                      prior_fees: {
-                        ...engagement.prior_fees,
-                        py_audit_fee: Math.max(0, Number(e.target.value) || 0),
-                      },
-                    })
-                  )
-                }
-                className="w-full rounded border border-[#303841]/25 px-3 py-1.5 font-mono text-xs tabular-nums disabled:bg-[#EFE8DD]/40"
-              />
+          {/* Part B — Last Year Fees Side-by-Side Table + Last Year Invoices Upload */}
+          <div className="space-y-2.5 border-t border-[#EFE8DD] pt-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-bold uppercase tracking-wide text-[#303841]">
+                Part B — Last Year Fees
+              </h3>
+              <span className="text-[11px] text-[#303841]/60">
+                Record prior year billed fees and attach supporting invoices or fee notes
+              </span>
             </div>
 
-            <div className="rounded-md border border-[#EFE8DD] p-3.5 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <label className="text-xs font-bold text-[#303841]">
-                  7. Last Year Tax Fee (RM)
-                </label>
-                <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#76ABAE] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    disabled={readOnly}
-                    checked={engagement.prior_fees.tax_agent_external}
-                    onChange={(e) => {
-                      const ext = e.target.checked;
-                      onUpdateEngagement(
-                        recalcWithBudget({
-                          ...engagement,
-                          prior_fees: {
-                            ...engagement.prior_fees,
-                            tax_agent_external: ext,
-                            tax_handled_by_firm: !ext,
-                            py_tax_fee: ext ? 0 : engagement.prior_fees.py_tax_fee,
-                          },
-                        })
-                      );
-                    }}
-                    className="accent-[#76ABAE]"
-                  />
-                  Tax Agent Not Us / External (N/A RM 0)
-                </label>
-              </div>
-              <input
-                type="number"
-                min={0}
-                disabled={readOnly || engagement.prior_fees.tax_agent_external}
-                value={
-                  engagement.prior_fees.tax_agent_external
-                    ? 0
-                    : engagement.prior_fees.py_tax_fee
-                }
-                onChange={(e) =>
-                  onUpdateEngagement(
-                    recalcWithBudget({
-                      ...engagement,
-                      prior_fees: {
-                        ...engagement.prior_fees,
-                        tax_handled_by_firm: true,
-                        py_tax_fee: Math.max(0, Number(e.target.value) || 0),
-                      },
-                    })
-                  )
-                }
-                className="w-full rounded border border-[#303841]/25 px-3 py-1.5 font-mono text-xs tabular-nums disabled:bg-[#EFE8DD]/40"
-              />
-            </div>
-          </div>
-
-          {/* Item 8 — CY Quotation Issued (Audit & Accounts ONLY; HIDDEN for Finance!) */}
-          {!isFinance && (
-            <div className="rounded-md border border-[#EFE8DD] bg-[#EFE8DD]/25 p-4 space-y-3">
+            <div className="rounded-md border border-[#EFE8DD] bg-[#EFE8DD]/25 p-4 space-y-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-bold text-[#303841]">
-                  8. Current Year Quotation Issued? (Audit &amp; Accounts)
+                  Newly Incorporated Company?
+                </span>
+                <div className="flex items-center gap-3 text-xs">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="newly_incorporated_company"
+                      disabled={readOnly}
+                      checked={!engagement.prior_fees.newly_incorporated}
+                      onChange={() =>
+                        onUpdateEngagement(
+                          recalcWithBudget({
+                            ...engagement,
+                            prior_fees: {
+                              ...engagement.prior_fees,
+                              newly_incorporated: false,
+                              compilation_na: false,
+                              mbrs_na: false,
+                              mitrs_na: false,
+                            },
+                          })
+                        )
+                      }
+                      className="accent-[#303841]"
+                    />
+                    <span>No</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="newly_incorporated_company"
+                      disabled={readOnly}
+                      checked={engagement.prior_fees.newly_incorporated}
+                      onChange={() =>
+                        onUpdateEngagement(
+                          recalcWithBudget({
+                            ...engagement,
+                            prior_fees: {
+                              ...engagement.prior_fees,
+                              newly_incorporated: true,
+                              py_audit_fee: 0,
+                              py_compilation_fee: 0,
+                              py_mbrs_fee: 0,
+                              py_tax_fee: 0,
+                              py_mitrs_fee: 0,
+                              compilation_na: false,
+                              mbrs_na: false,
+                              mitrs_na: false,
+                            },
+                          })
+                        )
+                      }
+                      className="accent-[#303841]"
+                    />
+                    <span>Yes</span>
+                  </label>
+                </div>
+              </div>
+
+              {!engagement.prior_fees.newly_incorporated && (
+                <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 items-stretch border-t border-[#EFE8DD] pt-4">
+                  {/* Left Side: 3-Column Prior Year Fee Table (Matching Part C) */}
+                  <div className="lg:col-span-7 overflow-x-auto rounded-md border border-[#303841]/20 bg-white">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="bg-[#EFE8DD]/75 text-[#303841] border-b border-[#303841]/15">
+                          <th className="px-3.5 py-2.5 text-left font-bold">Description</th>
+                          <th className="px-3 py-2.5 text-center font-bold whitespace-nowrap w-36">
+                            Tax Agent
+                          </th>
+                          <th className="px-3 py-2.5 text-right font-bold w-44">
+                            Last Year Fee (RM)
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#EFE8DD]">
+                        {/* 1. Last Year Audit Fee */}
+                        <tr className="hover:bg-[#EFE8DD]/15">
+                          <td className="px-3.5 py-2.5 align-middle font-bold text-[#303841]">
+                            Last Year Audit Fee (RM)
+                          </td>
+                          <td className="px-3 py-2.5 align-middle text-center" />
+                          <td className="px-3 py-2.5 align-middle">
+                            <input
+                              type="number"
+                              min={0}
+                              disabled={readOnly}
+                              aria-label="Last Year Audit Fee (RM)"
+                              value={engagement.prior_fees.py_audit_fee}
+                              onChange={(e) =>
+                                onUpdateEngagement(
+                                  recalcWithBudget({
+                                    ...engagement,
+                                    prior_fees: {
+                                      ...engagement.prior_fees,
+                                      py_audit_fee: Math.max(0, Number(e.target.value) || 0),
+                                    },
+                                  })
+                                )
+                              }
+                              className="w-full rounded border border-[#303841]/25 bg-white px-2.5 py-1.5 text-right font-mono text-xs tabular-nums disabled:bg-[#EFE8DD]/40"
+                            />
+                          </td>
+                        </tr>
+
+                        {/* 2. Last Year Compilation Fee */}
+                        <tr className="hover:bg-[#EFE8DD]/15">
+                          <td className="px-3.5 py-2.5 align-middle font-bold text-[#303841]">
+                            Last Year Compilation Fee (RM)
+                          </td>
+                          <td className="px-3 py-2.5 align-middle text-center" />
+                          <td className="px-3 py-2.5 align-middle">
+                            <input
+                              type="number"
+                              min={0}
+                              disabled={readOnly}
+                              aria-label="Last Year Compilation Fee (RM)"
+                              value={engagement.prior_fees.py_compilation_fee ?? 0}
+                              onChange={(e) =>
+                                onUpdateEngagement(
+                                  recalcWithBudget({
+                                    ...engagement,
+                                    prior_fees: {
+                                      ...engagement.prior_fees,
+                                      compilation_na: false,
+                                      py_compilation_fee: Math.max(0, Number(e.target.value) || 0),
+                                    },
+                                  })
+                                )
+                              }
+                              className="w-full rounded border border-[#303841]/25 bg-white px-2.5 py-1.5 text-right font-mono text-xs tabular-nums disabled:bg-[#EFE8DD]/40"
+                            />
+                          </td>
+                        </tr>
+
+                        {/* 3. Last Year MBRS Conversion Fee */}
+                        <tr className="hover:bg-[#EFE8DD]/15">
+                          <td className="px-3.5 py-2.5 align-middle font-bold text-[#303841]">
+                            Last Year MBRS Conversion Fee (RM)
+                          </td>
+                          <td className="px-3 py-2.5 align-middle text-center" />
+                          <td className="px-3 py-2.5 align-middle">
+                            <input
+                              type="number"
+                              min={0}
+                              disabled={readOnly}
+                              aria-label="Last Year MBRS Conversion Fee (RM)"
+                              value={engagement.prior_fees.py_mbrs_fee ?? 0}
+                              onChange={(e) =>
+                                onUpdateEngagement(
+                                  recalcWithBudget({
+                                    ...engagement,
+                                    prior_fees: {
+                                      ...engagement.prior_fees,
+                                      mbrs_na: false,
+                                      py_mbrs_fee: Math.max(0, Number(e.target.value) || 0),
+                                    },
+                                  })
+                                )
+                              }
+                              className="w-full rounded border border-[#303841]/25 bg-white px-2.5 py-1.5 text-right font-mono text-xs tabular-nums disabled:bg-[#EFE8DD]/40"
+                            />
+                          </td>
+                        </tr>
+
+                        {/* 4. Last Year Tax Fee */}
+                        <tr className="hover:bg-[#EFE8DD]/15">
+                          <td className="px-3.5 py-2.5 align-middle font-bold text-[#303841]">
+                            Last Year Tax Fee (RM)
+                          </td>
+                          <td className="px-3 py-2.5 align-middle text-center whitespace-nowrap">
+                            <label className="inline-flex items-center justify-center gap-1.5 text-[11px] font-semibold text-[#76ABAE] cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                disabled={readOnly}
+                                checked={engagement.prior_fees.tax_agent_external}
+                                onChange={(e) => {
+                                  const ext = e.target.checked;
+                                  onUpdateEngagement(
+                                    recalcWithBudget({
+                                      ...engagement,
+                                      prior_fees: {
+                                        ...engagement.prior_fees,
+                                        tax_agent_external: ext,
+                                        tax_handled_by_firm: !ext,
+                                        py_tax_fee: ext ? 0 : engagement.prior_fees.py_tax_fee,
+                                        mitrs_na: ext,
+                                        py_mitrs_fee: ext
+                                          ? 0
+                                          : engagement.prior_fees.py_mitrs_fee ?? 0,
+                                      },
+                                    })
+                                  );
+                                }}
+                                className="accent-[#76ABAE]"
+                              />
+                              Tax Agent Not Us
+                            </label>
+                          </td>
+                          <td className="px-3 py-2.5 align-middle">
+                            <input
+                              type="number"
+                              min={0}
+                              disabled={readOnly || engagement.prior_fees.tax_agent_external}
+                              aria-label="Last Year Tax Fee (RM)"
+                              value={
+                                engagement.prior_fees.tax_agent_external
+                                  ? 0
+                                  : engagement.prior_fees.py_tax_fee
+                              }
+                              onChange={(e) =>
+                                onUpdateEngagement(
+                                  recalcWithBudget({
+                                    ...engagement,
+                                    prior_fees: {
+                                      ...engagement.prior_fees,
+                                      tax_handled_by_firm: true,
+                                      py_tax_fee: Math.max(0, Number(e.target.value) || 0),
+                                    },
+                                  })
+                                )
+                              }
+                              className="w-full rounded border border-[#303841]/25 bg-white px-2.5 py-1.5 text-right font-mono text-xs tabular-nums disabled:bg-[#EFE8DD]/40"
+                            />
+                          </td>
+                        </tr>
+
+                        {/* 5. Last Year MITRS Submission Fee */}
+                        <tr className="hover:bg-[#EFE8DD]/15">
+                          <td className="px-3.5 py-2.5 align-middle font-bold text-[#303841]">
+                            Last Year MITRS Submission Fee (RM)
+                          </td>
+                          <td className="px-3 py-2.5 align-middle text-center whitespace-nowrap">
+                            <label className="inline-flex items-center justify-center gap-1.5 text-[11px] font-semibold text-[#76ABAE] cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                disabled={readOnly}
+                                checked={engagement.prior_fees.tax_agent_external}
+                                onChange={(e) => {
+                                  const ext = e.target.checked;
+                                  onUpdateEngagement(
+                                    recalcWithBudget({
+                                      ...engagement,
+                                      prior_fees: {
+                                        ...engagement.prior_fees,
+                                        tax_agent_external: ext,
+                                        tax_handled_by_firm: !ext,
+                                        py_tax_fee: ext ? 0 : engagement.prior_fees.py_tax_fee,
+                                        mitrs_na: ext,
+                                        py_mitrs_fee: ext
+                                          ? 0
+                                          : engagement.prior_fees.py_mitrs_fee ?? 0,
+                                      },
+                                    })
+                                  );
+                                }}
+                                className="accent-[#76ABAE]"
+                              />
+                              Tax Agent Not Us
+                            </label>
+                          </td>
+                          <td className="px-3 py-2.5 align-middle">
+                            <input
+                              type="number"
+                              min={0}
+                              disabled={readOnly || engagement.prior_fees.tax_agent_external}
+                              aria-label="Last Year MITRS Submission Fee (RM)"
+                              value={
+                                engagement.prior_fees.tax_agent_external
+                                  ? 0
+                                  : engagement.prior_fees.py_mitrs_fee ?? 0
+                              }
+                              onChange={(e) =>
+                                onUpdateEngagement(
+                                  recalcWithBudget({
+                                    ...engagement,
+                                    prior_fees: {
+                                      ...engagement.prior_fees,
+                                      mitrs_na: false,
+                                      py_mitrs_fee: Math.max(0, Number(e.target.value) || 0),
+                                    },
+                                  })
+                                )
+                              }
+                              className="w-full rounded border border-[#303841]/25 bg-white px-2.5 py-1.5 text-right font-mono text-xs tabular-nums disabled:bg-[#EFE8DD]/40"
+                            />
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Right Side: Last Year Invoices Upload Box */}
+                  <div
+                    onDragOver={(e) => {
+                      if (!readOnly) e.preventDefault();
+                    }}
+                    onDrop={(e) => {
+                      if (readOnly) return;
+                      e.preventDefault();
+                      if (e.dataTransfer.files?.length) {
+                        uploadFilesWithCategory(e.dataTransfer.files, 'PY_INVOICE_FEE_NOTE');
+                      }
+                    }}
+                    className="lg:col-span-5 flex flex-col justify-between rounded-md border border-dashed border-[#76ABAE]/70 bg-white/80 p-4 space-y-3"
+                  >
+                    <div className="space-y-2.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <p className="text-xs font-bold text-[#303841]">
+                            Last Year Fee Invoices / Fee Notes
+                          </p>
+                          <p className="mt-0.5 text-[11px] text-[#303841]/65">
+                            Attach prior year invoices or fee notes (PDF, Word, Excel, or Image)
+                          </p>
+                        </div>
+                        {engagement.documents.some((d) =>
+                          INVOICE_DOC_CATEGORIES.includes(d.category)
+                        ) && (
+                          <button
+                            type="button"
+                            disabled={readOnly || isExtracting}
+                            onClick={() =>
+                              handleAiAutoFill(
+                                engagement.documents.filter((d) =>
+                                  INVOICE_DOC_CATEGORIES.includes(d.category)
+                                )
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded bg-[#76ABAE] px-2.5 py-1 text-[11px] font-semibold text-[#303841] hover:bg-[#66989b] disabled:opacity-45 whitespace-nowrap shrink-0"
+                          >
+                            <Sparkles className="h-3 w-3" />
+                            {isExtracting ? 'Extracting...' : 'AI Auto-Fill Fees'}
+                          </button>
+                        )}
+                      </div>
+
+                      <label
+                        className={`inline-flex w-full items-center justify-center gap-1.5 rounded border border-[#303841]/30 bg-[#EFE8DD]/45 px-3 py-2 text-[11px] font-semibold text-[#303841] ${
+                          readOnly
+                            ? 'opacity-50 cursor-not-allowed'
+                            : 'cursor-pointer hover:bg-[#EFE8DD]'
+                        }`}
+                      >
+                        <Upload className="h-3.5 w-3.5 text-[#76ABAE]" />
+                        Upload Invoice File
+                        <input
+                          type="file"
+                          multiple
+                          disabled={readOnly}
+                          accept=".pdf,.doc,.docx,.xlsx,.xls,.csv,.jpg,.jpeg,.png,.webp,.txt"
+                          onChange={(e) => {
+                            if (e.target.files?.length) {
+                              uploadFilesWithCategory(e.target.files, 'PY_INVOICE_FEE_NOTE');
+                            }
+                            e.target.value = '';
+                          }}
+                          className="hidden"
+                        />
+                      </label>
+                    </div>
+
+                    {engagement.documents.filter((d) => INVOICE_DOC_CATEGORIES.includes(d.category))
+                      .length > 0 ? (
+                      <div className="divide-y divide-[#EFE8DD] rounded border border-[#EFE8DD] bg-white max-h-44 overflow-y-auto">
+                        {engagement.documents
+                          .filter((d) => INVOICE_DOC_CATEGORIES.includes(d.category))
+                          .map((doc) =>
+                            renderDocumentChip(doc, {
+                              badgeOverride: 'PY Invoice',
+                            })
+                          )}
+                      </div>
+                    ) : (
+                      <div className="rounded border border-dashed border-[#303841]/20 bg-[#EFE8DD]/15 px-3 py-3 text-center text-[11px] text-[#303841]/55">
+                        Drop prior year invoice files here or click Upload Invoice File.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Part C — Current Year Quotation (All Departments: Audit, Accounts & Finance) */}
+          <div className="space-y-2.5 border-t border-[#EFE8DD] pt-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-bold uppercase tracking-wide text-[#303841]">
+                Part C — Current Year Quotation
+              </h3>
+              <span className="text-[11px] text-[#303841]/60">
+                Record issued current year quotation details and attach quotation document
+              </span>
+            </div>
+
+            <div className="rounded-md border border-[#EFE8DD] bg-[#EFE8DD]/25 p-4 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-[#303841]">
+                  Current Year Quotation Issued?
                 </span>
                 <div className="flex items-center gap-3 text-xs">
                   <label className="inline-flex items-center gap-1.5 cursor-pointer">
@@ -859,267 +2276,786 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                 </div>
               </div>
 
-              {engagement.quotation.quotation_issued && (
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-4 border-t border-[#EFE8DD] pt-3">
-                  <div>
-                    <label className="block text-[11px] font-semibold text-[#303841]">
-                      Quote Type
-                    </label>
-                    <select
-                      disabled={readOnly}
-                      value={engagement.quotation.quotation_type}
-                      onChange={(e) =>
-                        onUpdateEngagement(
-                          recalcWithBudget({
-                            ...engagement,
-                            quotation: {
-                              ...engagement.quotation,
-                              quotation_type: e.target.value as QuotationType,
-                            },
-                          })
-                        )
-                      }
-                      className="mt-1 w-full rounded border border-[#303841]/25 bg-white px-2.5 py-1.5 text-xs"
+              {engagement.quotation.quotation_issued && (() => {
+                const q = engagement.quotation;
+                const quoteRows: Array<{
+                  key: QuotationFeeKey;
+                  label: string;
+                  fixedField:
+                    | 'fixed_audit_fee'
+                    | 'fixed_compilation_fee'
+                    | 'fixed_mbrs_fee'
+                    | 'fixed_tax_fee'
+                    | 'fixed_mitrs_fee';
+                  rangeFlagField:
+                    | 'audit_is_range'
+                    | 'compilation_is_range'
+                    | 'mbrs_is_range'
+                    | 'tax_is_range'
+                    | 'mitrs_is_range';
+                  minField:
+                    | 'range_audit_min'
+                    | 'range_compilation_min'
+                    | 'range_mbrs_min'
+                    | 'range_tax_min'
+                    | 'range_mitrs_min';
+                  maxField:
+                    | 'range_audit_max'
+                    | 'range_compilation_max'
+                    | 'range_mbrs_max'
+                    | 'range_tax_max'
+                    | 'range_mitrs_max';
+                  fixedValue: number;
+                  minValue: number;
+                  maxValue: number;
+                }> = [
+                  {
+                    key: 'audit',
+                    label: 'Quoted Audit Fee (RM)',
+                    fixedField: 'fixed_audit_fee',
+                    rangeFlagField: 'audit_is_range',
+                    minField: 'range_audit_min',
+                    maxField: 'range_audit_max',
+                    fixedValue: q.fixed_audit_fee,
+                    minValue: q.range_audit_min,
+                    maxValue: q.range_audit_max,
+                  },
+                  {
+                    key: 'compilation',
+                    label: 'Quoted Compilation Fee (RM)',
+                    fixedField: 'fixed_compilation_fee',
+                    rangeFlagField: 'compilation_is_range',
+                    minField: 'range_compilation_min',
+                    maxField: 'range_compilation_max',
+                    fixedValue: q.fixed_compilation_fee ?? 0,
+                    minValue: q.range_compilation_min ?? 0,
+                    maxValue: q.range_compilation_max ?? 0,
+                  },
+                  {
+                    key: 'mbrs',
+                    label: 'Quoted MBRS Conversion Fee (RM)',
+                    fixedField: 'fixed_mbrs_fee',
+                    rangeFlagField: 'mbrs_is_range',
+                    minField: 'range_mbrs_min',
+                    maxField: 'range_mbrs_max',
+                    fixedValue: q.fixed_mbrs_fee ?? 0,
+                    minValue: q.range_mbrs_min ?? 0,
+                    maxValue: q.range_mbrs_max ?? 0,
+                  },
+                  {
+                    key: 'tax',
+                    label: 'Quoted Tax Fee (RM)',
+                    fixedField: 'fixed_tax_fee',
+                    rangeFlagField: 'tax_is_range',
+                    minField: 'range_tax_min',
+                    maxField: 'range_tax_max',
+                    fixedValue: q.fixed_tax_fee,
+                    minValue: q.range_tax_min,
+                    maxValue: q.range_tax_max,
+                  },
+                  {
+                    key: 'mitrs',
+                    label: 'Quoted MITRS Submission Fee (RM)',
+                    fixedField: 'fixed_mitrs_fee',
+                    rangeFlagField: 'mitrs_is_range',
+                    minField: 'range_mitrs_min',
+                    maxField: 'range_mitrs_max',
+                    fixedValue: q.fixed_mitrs_fee ?? 0,
+                    minValue: q.range_mitrs_min ?? 0,
+                    maxValue: q.range_mitrs_max ?? 0,
+                  },
+                ];
+
+                const updateQuotation = (patch: Partial<AuditEngagement['quotation']>) => {
+                  const nextQuotation = { ...q, ...patch };
+                  const anyRange = (['audit', 'compilation', 'mbrs', 'tax', 'mitrs'] as const).some(
+                    (k) => isQuotationRowRange(nextQuotation, k)
+                  );
+                  onUpdateEngagement(
+                    recalcWithBudget({
+                      ...engagement,
+                      quotation: {
+                        ...nextQuotation,
+                        quotation_type: anyRange ? 'GENERAL_RANGE' : 'FIXED',
+                      },
+                    })
+                  );
+                };
+
+                return (
+                  <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 items-stretch border-t border-[#EFE8DD] pt-4">
+                    {/* Left Side: 3-Column 5-Row Standardized Quoted Fee Table */}
+                    <div className="lg:col-span-7 overflow-x-auto rounded-md border border-[#303841]/20 bg-white">
+                      <table className="w-full text-xs">
+                        <thead>
+                          <tr className="bg-[#EFE8DD]/75 text-[#303841] border-b border-[#303841]/15">
+                            <th className="px-3.5 py-2.5 text-left font-bold">Description</th>
+                            <th className="px-3 py-2.5 text-center font-bold whitespace-nowrap w-28">
+                              Fee Basis
+                            </th>
+                            <th className="px-3 py-2.5 text-right font-bold w-60">
+                              Quoted Fee (RM)
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#EFE8DD]">
+                          {quoteRows.map((row) => {
+                            const rowIsRange = isQuotationRowRange(q, row.key);
+                            return (
+                              <tr key={row.key} className="hover:bg-[#EFE8DD]/15">
+                                <td className="px-3.5 py-2.5 align-middle font-bold text-[#303841]">
+                                  {row.label}
+                                </td>
+                                <td className="px-3 py-2.5 align-middle text-center whitespace-nowrap">
+                                  <label className="inline-flex items-center justify-center gap-1.5 text-[11px] font-semibold text-[#76ABAE] cursor-pointer select-none">
+                                    <input
+                                      type="checkbox"
+                                      disabled={readOnly}
+                                      checked={rowIsRange}
+                                      onChange={(e) => {
+                                        const checked = e.target.checked;
+                                        updateQuotation({
+                                          [row.rangeFlagField]: checked,
+                                        });
+                                      }}
+                                      className="accent-[#76ABAE]"
+                                    />
+                                    Range Fee
+                                  </label>
+                                </td>
+                                <td className="px-3 py-2.5 align-middle">
+                                  {rowIsRange ? (
+                                    <div className="flex items-center gap-1.5">
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        disabled={readOnly}
+                                        aria-label={`${row.label} Range Min`}
+                                        placeholder="Min (RM)"
+                                        value={row.minValue}
+                                        onChange={(e) =>
+                                          updateQuotation({
+                                            [row.rangeFlagField]: true,
+                                            [row.minField]: Math.max(0, Number(e.target.value) || 0),
+                                          })
+                                        }
+                                        className="w-full min-w-0 rounded border border-[#303841]/25 bg-white px-2 py-1.5 text-right font-mono text-xs tabular-nums disabled:bg-[#EFE8DD]/40"
+                                      />
+                                      <span className="text-xs font-bold text-[#303841]/55 shrink-0">
+                                        ~
+                                      </span>
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        disabled={readOnly}
+                                        aria-label={`${row.label} Range Max`}
+                                        placeholder="Max (RM)"
+                                        value={row.maxValue}
+                                        onChange={(e) =>
+                                          updateQuotation({
+                                            [row.rangeFlagField]: true,
+                                            [row.maxField]: Math.max(0, Number(e.target.value) || 0),
+                                          })
+                                        }
+                                        className="w-full min-w-0 rounded border border-[#303841]/25 bg-white px-2 py-1.5 text-right font-mono text-xs tabular-nums disabled:bg-[#EFE8DD]/40"
+                                      />
+                                    </div>
+                                  ) : (
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      disabled={readOnly}
+                                      aria-label={row.label}
+                                      value={row.fixedValue}
+                                      onChange={(e) =>
+                                        updateQuotation({
+                                          [row.rangeFlagField]: false,
+                                          [row.fixedField]: Math.max(
+                                            0,
+                                            Number(e.target.value) || 0
+                                          ),
+                                        })
+                                      }
+                                      className="w-full rounded border border-[#303841]/25 bg-white px-2.5 py-1.5 text-right font-mono text-xs tabular-nums disabled:bg-[#EFE8DD]/40"
+                                    />
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {/* Right Side: Dedicated Upload Quotation Document Box */}
+                    <div
+                      onDragOver={(e) => {
+                        if (!readOnly) e.preventDefault();
+                      }}
+                      onDrop={(e) => {
+                        if (readOnly) return;
+                        e.preventDefault();
+                        if (e.dataTransfer.files?.length) {
+                          handleUploadQuotationFiles(e.dataTransfer.files);
+                        }
+                      }}
+                      className="lg:col-span-5 flex flex-col justify-between rounded-md border border-dashed border-[#76ABAE]/70 bg-white/80 p-4 space-y-3"
                     >
-                      <option value="FIXED">Fixed Binding Fee</option>
-                      <option value="GENERAL_RANGE">General Reference Range</option>
-                    </select>
-                  </div>
+                      <div className="space-y-2.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <p className="text-xs font-bold text-[#303841]">
+                              Upload Quotation Document
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-[#303841]/65">
+                              Attach issued quotation (PDF, Word, Excel, or Image)
+                            </p>
+                          </div>
+                          {engagement.documents.some((d) => d.category === 'CY_QUOTATION') && (
+                            <button
+                              type="button"
+                              disabled={readOnly || isExtracting}
+                              onClick={() =>
+                                handleAiAutoFill(
+                                  engagement.documents.filter((d) => d.category === 'CY_QUOTATION')
+                                )
+                              }
+                              className="inline-flex items-center gap-1 rounded bg-[#76ABAE] px-2.5 py-1 text-[11px] font-semibold text-[#303841] hover:bg-[#66989b] disabled:opacity-45 whitespace-nowrap shrink-0"
+                            >
+                              <Sparkles className="h-3 w-3" />
+                              {isExtracting ? 'Extracting...' : 'AI Auto-Fill Quote'}
+                            </button>
+                          )}
+                        </div>
 
-                  <div>
-                    <label className="block text-[11px] font-semibold text-[#303841]">
-                      Quotation Ref
-                    </label>
-                    <input
-                      type="text"
-                      disabled={readOnly}
-                      value={engagement.quotation.quotation_ref}
-                      onChange={(e) =>
-                        onUpdateEngagement({
-                          ...engagement,
-                          quotation: { ...engagement.quotation, quotation_ref: e.target.value },
-                        })
-                      }
-                      placeholder="QTN/2026/..."
-                      className="mt-1 w-full rounded border border-[#303841]/25 bg-white px-2.5 py-1.5 text-xs"
-                    />
-                  </div>
-
-                  {engagement.quotation.quotation_type === 'FIXED' ? (
-                    <>
-                      <div>
-                        <label className="block text-[11px] font-semibold text-[#303841]">
-                          Quoted Fee (RM)
+                        <label
+                          className={`inline-flex w-full items-center justify-center gap-1.5 rounded border border-[#303841]/30 bg-[#EFE8DD]/45 px-3 py-2 text-[11px] font-semibold text-[#303841] ${
+                            readOnly
+                              ? 'opacity-50 cursor-not-allowed'
+                              : 'cursor-pointer hover:bg-[#EFE8DD]'
+                          }`}
+                        >
+                          <Upload className="h-3.5 w-3.5 text-[#76ABAE]" />
+                          Upload Quotation File
+                          <input
+                            type="file"
+                            multiple
+                            disabled={readOnly}
+                            accept=".pdf,.doc,.docx,.xlsx,.xls,.csv,.jpg,.jpeg,.png,.webp"
+                            onChange={(e) => {
+                              if (e.target.files?.length) {
+                                handleUploadQuotationFiles(e.target.files);
+                              }
+                              e.target.value = '';
+                            }}
+                            className="hidden"
+                          />
                         </label>
-                        <input
-                          type="number"
-                          min={0}
-                          disabled={readOnly}
-                          value={engagement.quotation.fixed_audit_fee}
-                          onChange={(e) =>
-                            onUpdateEngagement(
-                              recalcWithBudget({
-                                ...engagement,
-                                quotation: {
-                                  ...engagement.quotation,
-                                  fixed_audit_fee: Math.max(0, Number(e.target.value) || 0),
-                                },
+                      </div>
+
+                      {engagement.documents.filter((d) => d.category === 'CY_QUOTATION').length >
+                      0 ? (
+                        <div className="divide-y divide-[#EFE8DD] rounded border border-[#EFE8DD] bg-white max-h-44 overflow-y-auto">
+                          {engagement.documents
+                            .filter((d) => d.category === 'CY_QUOTATION')
+                            .map((doc) =>
+                              renderDocumentChip(doc, {
+                                allowReplace: true,
+                                badgeOverride: 'CY Quotation',
                               })
-                            )
-                          }
-                          className="mt-1 w-full rounded border border-[#303841]/25 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11px] font-semibold text-[#303841]">
-                          Quoted Date
-                        </label>
+                            )}
+                        </div>
+                      ) : (
+                        <div className="rounded border border-dashed border-[#303841]/20 bg-[#EFE8DD]/15 px-3 py-3 text-center text-[11px] text-[#303841]/55">
+                          Drop issued quotation file here or click Upload Quotation File.
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
+
+          {/* Part D — TU Confirmed Current Year Fee (Audit Department Only) */}
+          {isAudit && (() => {
+            const tuAccountsDoneByDept = isAccountsDoneByTu(engagement.tu_confirmed_fees);
+            const tuFees = {
+              accounts_done_by_tu: tuAccountsDoneByDept,
+              audit_fee_na: false,
+              audit_fee: engagement.tu_confirmed_fees?.audit_fee_na
+                ? 0
+                : engagement.tu_confirmed_fees?.audit_fee ?? 0,
+              compilation_fee_na: false,
+              compilation_fee: engagement.tu_confirmed_fees?.compilation_fee_na
+                ? 0
+                : engagement.tu_confirmed_fees?.compilation_fee ?? 0,
+              mbrs_fee: engagement.tu_confirmed_fees?.mbrs_fee ?? 0,
+              tax_fee_na: false,
+              tax_fee: engagement.tu_confirmed_fees?.tax_fee_na
+                ? 0
+                : engagement.tu_confirmed_fees?.tax_fee ?? 0,
+              mitrs_fee: engagement.tu_confirmed_fees?.mitrs_fee ?? 0,
+            };
+            const updateTuFees = (patch: Partial<typeof tuFees>) => {
+              onUpdateEngagement({
+                ...engagement,
+                tu_confirmed_fees: {
+                  ...tuFees,
+                  ...patch,
+                  audit_fee_na: false,
+                  compilation_fee_na: false,
+                  tax_fee_na: false,
+                },
+              });
+            };
+            const tuDocs = engagement.documents.filter((d) =>
+              TU_CONFIRMATION_DOC_CATEGORIES.includes(d.category)
+            );
+            const tuRows: Array<{
+              key: 'audit_fee' | 'compilation_fee' | 'mbrs_fee' | 'tax_fee' | 'mitrs_fee';
+              label: string;
+              value: number;
+            }> = [
+              {
+                key: 'audit_fee',
+                label: 'TU Confirmed Current Year Audit Fee (RM)',
+                value: tuFees.audit_fee,
+              },
+              {
+                key: 'compilation_fee',
+                label: 'TU Confirmed Current Year Compilation Fee (RM)',
+                value: tuFees.compilation_fee,
+              },
+              {
+                key: 'mbrs_fee',
+                label: 'TU Confirmed Current Year MBRS Conversion Fee (RM)',
+                value: tuFees.mbrs_fee,
+              },
+              {
+                key: 'tax_fee',
+                label: 'TU Confirmed Current Year Tax Fee (RM)',
+                value: tuFees.tax_fee,
+              },
+              {
+                key: 'mitrs_fee',
+                label: 'TU Confirmed Current Year MITRS Submission Fee (RM)',
+                value: tuFees.mitrs_fee,
+              },
+            ];
+            return (
+              <div className="space-y-2.5 border-t border-[#EFE8DD] pt-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wide text-[#303841]">
+                    Part D — TU Confirmed Current Year Fee
+                  </h3>
+                  <span className="text-[11px] text-[#303841]/60">
+                    Record TU confirmed current year fees and attach supporting confirmation documents
+                  </span>
+                </div>
+
+                <div className="rounded-md border border-[#EFE8DD] bg-[#EFE8DD]/25 p-4 space-y-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-[#303841]">
+                      Accounts done by TU dept?
+                    </span>
+                    <div className="flex items-center gap-3 text-xs">
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
                         <input
-                          type="date"
+                          type="radio"
+                          name="accounts_done_by_tu"
                           disabled={readOnly}
-                          value={engagement.quotation.quotation_date}
-                          onChange={(e) =>
-                            onUpdateEngagement({
-                              ...engagement,
-                              quotation: { ...engagement.quotation, quotation_date: e.target.value },
-                            })
-                          }
-                          className="mt-1 w-full rounded border border-[#303841]/25 bg-white px-2.5 py-1.5 font-mono text-xs"
+                          checked={!tuAccountsDoneByDept}
+                          onChange={() => updateTuFees({ accounts_done_by_tu: false })}
+                          className="accent-[#303841]"
                         />
+                        <span>No</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="accounts_done_by_tu"
+                          disabled={readOnly}
+                          checked={tuAccountsDoneByDept}
+                          onChange={() => updateTuFees({ accounts_done_by_tu: true })}
+                          className="accent-[#303841]"
+                        />
+                        <span>Yes</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  {tuAccountsDoneByDept && (
+                    <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 items-stretch">
+                      {/* Left Side: 2-Column TU Confirmed Fee Table (5 Standardized Rows, No N/A Checkboxes) */}
+                      <div className="lg:col-span-7 overflow-x-auto rounded-md border border-[#303841]/20 bg-white">
+                        <table className="w-full text-xs">
+                          <thead>
+                            <tr className="bg-[#EFE8DD]/75 text-[#303841] border-b border-[#303841]/15">
+                              <th className="px-3.5 py-2.5 text-left font-bold">Description</th>
+                              <th className="px-3 py-2.5 text-right font-bold w-44">
+                                Confirmed Fee (RM)
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#EFE8DD]">
+                            {tuRows.map((row) => (
+                              <tr key={row.key} className="hover:bg-[#EFE8DD]/15">
+                                <td className="px-3.5 py-2.5 align-middle">
+                                  <p className="font-bold text-[#303841]">{row.label}</p>
+                                </td>
+                                <td className="px-3 py-2.5 align-middle">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    disabled={readOnly}
+                                    aria-label={row.label}
+                                    value={row.value}
+                                    onChange={(e) =>
+                                      updateTuFees({
+                                        [row.key]: Math.max(0, Number(e.target.value) || 0),
+                                      })
+                                    }
+                                    className="w-full rounded border border-[#303841]/25 bg-white px-2.5 py-1.5 text-right font-mono text-xs tabular-nums disabled:bg-[#EFE8DD]/40"
+                                  />
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
                       </div>
-                    </>
-                  ) : (
+
+                      {/* Right Side: TU Confirmed Fee Supporting Documents Upload Box */}
+                      <div
+                        onDragOver={(e) => {
+                          if (!readOnly) e.preventDefault();
+                        }}
+                        onDrop={(e) => {
+                          if (readOnly) return;
+                          e.preventDefault();
+                          if (e.dataTransfer.files?.length) {
+                            uploadFilesWithCategory(
+                              e.dataTransfer.files,
+                              'TU_COMBINED_CONFIRMATION'
+                            );
+                          }
+                        }}
+                        className="lg:col-span-5 flex flex-col justify-between rounded-md border border-dashed border-[#76ABAE]/70 bg-white/80 p-4 space-y-3"
+                      >
+                        <div className="space-y-2.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <p className="text-xs font-bold text-[#303841]">
+                                TU Confirmed Fee Supporting Documents
+                              </p>
+                              <p className="mt-0.5 text-[11px] text-[#303841]/65">
+                                Attach TU confirmation email, fee schedule, or supporting documents (PDF, Word, Excel, or Image)
+                              </p>
+                            </div>
+                            {tuDocs.length > 0 && (
+                              <button
+                                type="button"
+                                disabled={readOnly || isExtracting}
+                                onClick={() => handleAiAutoFill(tuDocs)}
+                                className="inline-flex items-center gap-1 rounded bg-[#76ABAE] px-2.5 py-1 text-[11px] font-semibold text-[#303841] hover:bg-[#66989b] disabled:opacity-45 whitespace-nowrap shrink-0"
+                              >
+                                <Sparkles className="h-3 w-3" />
+                                {isExtracting ? 'Extracting...' : 'AI Auto-Fill Fees'}
+                              </button>
+                            )}
+                          </div>
+
+                          <label
+                            className={`inline-flex w-full items-center justify-center gap-1.5 rounded border border-[#303841]/30 bg-[#EFE8DD]/45 px-3 py-2 text-[11px] font-semibold text-[#303841] ${
+                              readOnly
+                                ? 'opacity-50 cursor-not-allowed'
+                                : 'cursor-pointer hover:bg-[#EFE8DD]'
+                            }`}
+                          >
+                            <Upload className="h-3.5 w-3.5 text-[#76ABAE]" />
+                            Upload Confirmation File
+                            <input
+                              type="file"
+                              multiple
+                              disabled={readOnly}
+                              accept=".pdf,.doc,.docx,.xlsx,.xls,.csv,.jpg,.jpeg,.png,.webp,.txt,.eml,.msg"
+                              onChange={(e) => {
+                                if (e.target.files?.length) {
+                                  uploadFilesWithCategory(
+                                    e.target.files,
+                                    'TU_COMBINED_CONFIRMATION'
+                                  );
+                                }
+                                e.target.value = '';
+                              }}
+                              className="hidden"
+                            />
+                          </label>
+                        </div>
+
+                        {tuDocs.length > 0 ? (
+                          <div className="divide-y divide-[#EFE8DD] rounded border border-[#EFE8DD] bg-white max-h-44 overflow-y-auto">
+                            {tuDocs.map((doc) =>
+                              renderDocumentChip(doc, {
+                                badgeOverride: 'TU Confirmation',
+                              })
+                            )}
+                          </div>
+                        ) : (
+                          <div className="rounded border border-dashed border-[#303841]/20 bg-[#EFE8DD]/15 px-3 py-3 text-center text-[11px] text-[#303841]/55">
+                            Drop TU confirmation files here or click Upload Confirmation File.
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Live Computed MIA RPG 7 Benchmark Summary Panel */}
+          <div className="border-t border-[#EFE8DD] pt-5">
+            <div className="rounded-lg border border-[#76ABAE]/60 bg-white overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-[#303841] px-4 py-2.5 text-white">
+                <div className="flex items-center gap-2">
+                  <Calculator className="h-4 w-4 text-[#76ABAE]" />
+                  <h3 className="text-xs font-bold tracking-wide uppercase">
+                    Live MIA RPG 7 Computed Benchmark &amp; Allowable Hours Summary
+                  </h3>
+                </div>
+                <span className="font-mono text-[11px] text-[#76ABAE] font-semibold">
+                  Active Basis: {rpg7.activeBasisLabel}
+                </span>
+              </div>
+
+              <div className="p-4 space-y-3 bg-[#76ABAE]/5">
+                {/* Row 1: Three Scale Fees + Average of Highest 2 Bases MIA RPG 7 Minimum Audit Fee */}
+                <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                  <div
+                    className={`rounded-md border p-3 bg-white ${
+                      getBasisRank('Gross Revenue') === 1
+                        ? 'border-[#FF5722]/50 ring-1 ring-[#FF5722]/20'
+                        : getBasisRank('Gross Revenue') === 2
+                        ? 'border-[#76ABAE] ring-1 ring-[#76ABAE]/35'
+                        : 'border-[#E2DDD5]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <p className="text-[10px] font-semibold uppercase tracking-wide text-[#64748B]">
+                        Revenue Basis Fee
+                      </p>
+                      {getBasisRank('Gross Revenue') && (
+                        <span
+                          className={`inline-flex items-center rounded border px-1.5 py-0.2 font-mono text-[9px] font-bold uppercase ${
+                            getBasisRank('Gross Revenue') === 1
+                              ? 'border-[#FF5722]/40 bg-[#FFF5F2] text-[#FF5722]'
+                              : 'border-[#76ABAE]/45 bg-[#76ABAE]/15 text-[#303841]'
+                          }`}
+                        >
+                          Top {getBasisRank('Gross Revenue')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                      <p className="font-mono text-base font-bold text-[#1E293B] tabular-nums">
+                        {formatRM(rpg7.revenue.recommendedFee)}
+                      </p>
+                      {rpg7.revenue.isMinFloorApplied && (
+                        <span className="inline-flex items-center rounded border border-[#FDE68A] bg-[#FFFBEB] px-1.5 py-0.5 text-[9px] font-semibold text-[#B45309]">
+                          Min RM 800 Floor
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-[10px] text-[#64748B]">
+                      {rpg7.revenue.isMinFloorApplied
+                        ? 'Min RM 800 Floor Applied'
+                        : rpg7.revenue.isNegotiableFloor
+                        ? 'Floor (Above RM 10M)'
+                        : 'RPG 7 Sliding Scale'}
+                    </p>
+                  </div>
+
+                  <div
+                    className={`rounded-md border p-3 bg-white ${
+                      getBasisRank('Total Assets (Excl. Intangibles)') === 1
+                        ? 'border-[#FF5722]/50 ring-1 ring-[#FF5722]/20'
+                        : getBasisRank('Total Assets (Excl. Intangibles)') === 2
+                        ? 'border-[#76ABAE] ring-1 ring-[#76ABAE]/35'
+                        : 'border-[#E2DDD5]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <p className="text-[10px] font-semibold uppercase tracking-wide text-[#64748B]">
+                        Total Assets Basis Fee
+                      </p>
+                      {getBasisRank('Total Assets (Excl. Intangibles)') && (
+                        <span
+                          className={`inline-flex items-center rounded border px-1.5 py-0.2 font-mono text-[9px] font-bold uppercase ${
+                            getBasisRank('Total Assets (Excl. Intangibles)') === 1
+                              ? 'border-[#FF5722]/40 bg-[#FFF5F2] text-[#FF5722]'
+                              : 'border-[#76ABAE]/45 bg-[#76ABAE]/15 text-[#303841]'
+                          }`}
+                        >
+                          Top {getBasisRank('Total Assets (Excl. Intangibles)')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                      <p className="font-mono text-base font-bold text-[#1E293B] tabular-nums">
+                        {formatRM(rpg7.assets.recommendedFee)}
+                      </p>
+                      {rpg7.assets.isMinFloorApplied && (
+                        <span className="inline-flex items-center rounded border border-[#FDE68A] bg-[#FFFBEB] px-1.5 py-0.5 text-[9px] font-semibold text-[#B45309]">
+                          Min RM 800 Floor
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-[10px] text-[#64748B]">
+                      {rpg7.assets.isMinFloorApplied
+                        ? 'Min RM 800 Floor Applied'
+                        : rpg7.assets.isNegotiableFloor
+                        ? 'Floor (Above RM 10M)'
+                        : 'RPG 7 Sliding Scale'}
+                    </p>
+                  </div>
+
+                  <div
+                    className={`rounded-md border p-3 bg-white ${
+                      getBasisRank('Total Expenses') === 1
+                        ? 'border-[#FF5722]/50 ring-1 ring-[#FF5722]/20'
+                        : getBasisRank('Total Expenses') === 2
+                        ? 'border-[#76ABAE] ring-1 ring-[#76ABAE]/35'
+                        : 'border-[#E2DDD5]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <p className="text-[10px] font-semibold uppercase tracking-wide text-[#64748B]">
+                        Total Expenses Basis Fee
+                      </p>
+                      {getBasisRank('Total Expenses') && (
+                        <span
+                          className={`inline-flex items-center rounded border px-1.5 py-0.2 font-mono text-[9px] font-bold uppercase ${
+                            getBasisRank('Total Expenses') === 1
+                              ? 'border-[#FF5722]/40 bg-[#FFF5F2] text-[#FF5722]'
+                              : 'border-[#76ABAE]/45 bg-[#76ABAE]/15 text-[#303841]'
+                          }`}
+                        >
+                          Top {getBasisRank('Total Expenses')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                      <p className="font-mono text-base font-bold text-[#1E293B] tabular-nums">
+                        {formatRM(rpg7.expenses.recommendedFee)}
+                      </p>
+                      {rpg7.expenses.isMinFloorApplied && (
+                        <span className="inline-flex items-center rounded border border-[#FDE68A] bg-[#FFFBEB] px-1.5 py-0.5 text-[9px] font-semibold text-[#B45309]">
+                          Min RM 800 Floor
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-[10px] text-[#64748B]">
+                      {rpg7.expenses.isMinFloorApplied
+                        ? 'Min RM 800 Floor Applied'
+                        : rpg7.expenses.isNegotiableFloor
+                        ? 'Floor (Above RM 3M)'
+                        : 'RPG 7 Expenses Scale'}
+                    </p>
+                  </div>
+
+                  <div className="rounded-md border border-[#FF5722]/45 border-l-4 border-l-[#FF5722] bg-[#FFF5F2] p-3 text-[#1E293B]">
+                    <p className="text-[10px] font-bold uppercase tracking-wide text-[#303841]">
+                      MIA RPG 7 Recommended Min Fee
+                    </p>
+                    <div className="mt-1 flex flex-wrap items-center gap-2">
+                      <p className="font-mono text-lg font-extrabold text-[#FF5722] tabular-nums">
+                        {formatRM(rpg7BenchmarkFee)}
+                      </p>
+                      {rpg7.isMinFloorApplied && (
+                        <span className="inline-flex items-center rounded border border-[#FDE68A] bg-[#FFFBEB] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-[#B45309]">
+                          Min RM 800 Floor
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-[10px] text-[#64748B]">
+                      Average of highest 2 bases ({rpg7.topTwoShortLabels[0]} &amp; {rpg7.topTwoShortLabels[1]})
+                    </p>
+                  </div>
+                </div>
+
+                {/* Row 2: 70% Fieldwork Fee Budget, Total Allowable Hours, and Audit 90%/10% Split */}
+                <div
+                  className={`grid grid-cols-1 gap-3 border-t border-[#76ABAE]/30 pt-3 ${
+                    isAudit ? 'sm:grid-cols-2 lg:grid-cols-4' : 'sm:grid-cols-2'
+                  }`}
+                >
+                  <div className="rounded-md border border-[#303841]/15 bg-white px-3.5 py-2.5">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-[#303841]/65">
+                      70% Allowable Fieldwork Budget
+                    </p>
+                    <p className="mt-0.5 font-mono text-sm font-bold text-[#303841] tabular-nums">
+                      {formatRM(rpg7FieldworkFeeBudget)}
+                    </p>
+                    <p className="text-[10px] text-[#303841]/55">
+                      70% × {formatRM(rpg7BenchmarkFee)}
+                    </p>
+                  </div>
+
+                  <div className="rounded-md border border-[#76ABAE]/50 bg-white px-3.5 py-2.5">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-[#303841]/65">
+                      Total Allowable Fieldwork Hours
+                    </p>
+                    <p className="mt-0.5 font-mono text-sm font-bold text-[#76ABAE] tabular-nums">
+                      {rpg7HourBreakdown.totalAllowableHours.toFixed(1)} hrs
+                    </p>
+                    <p className="text-[10px] text-[#303841]/55 font-mono">
+                      @ Executor {engagement.time_budget.executor_tier} (RM {liveExecutorRate}/hr)
+                    </p>
+                  </div>
+
+                  {isAudit && (
                     <>
-                      <div>
-                        <label className="block text-[11px] font-semibold text-[#303841]">
-                          Range Min (RM)
-                        </label>
-                        <input
-                          type="number"
-                          min={0}
-                          disabled={readOnly}
-                          value={engagement.quotation.range_audit_min}
-                          onChange={(e) =>
-                            onUpdateEngagement({
-                              ...engagement,
-                              quotation: {
-                                ...engagement.quotation,
-                                range_audit_min: Math.max(0, Number(e.target.value) || 0),
-                              },
-                            })
-                          }
-                          className="mt-1 w-full rounded border border-[#303841]/25 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums"
-                        />
+                      <div className="rounded-md border border-[#303841]/15 bg-white px-3.5 py-2.5">
+                        <p className="text-[10px] font-semibold uppercase tracking-wide text-[#303841]/65">
+                          90% Section Planning Cap
+                        </p>
+                        <p className="mt-0.5 font-mono text-sm font-bold text-[#303841] tabular-nums">
+                          {rpg7HourBreakdown.plannableSectionCapHours.toFixed(1)} hrs
+                        </p>
+                        <p className="text-[10px] text-[#303841]/55">
+                          Max allocatable across 26 audit sections
+                        </p>
                       </div>
-                      <div>
-                        <label className="block text-[11px] font-semibold text-[#303841]">
-                          Range Max (RM)
-                        </label>
-                        <input
-                          type="number"
-                          min={0}
-                          disabled={readOnly}
-                          value={engagement.quotation.range_audit_max}
-                          onChange={(e) =>
-                            onUpdateEngagement({
-                              ...engagement,
-                              quotation: {
-                                ...engagement.quotation,
-                                range_audit_max: Math.max(0, Number(e.target.value) || 0),
-                              },
-                            })
-                          }
-                          className="mt-1 w-full rounded border border-[#303841]/25 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums"
-                        />
+
+                      <div className="rounded-md border border-[#FF5722]/35 bg-white px-3.5 py-2.5">
+                        <p className="text-[10px] font-semibold uppercase tracking-wide text-[#FF5722]">
+                          10% Clear Review Reserve
+                        </p>
+                        <p className="mt-0.5 font-mono text-sm font-bold text-[#FF5722] tabular-nums">
+                          {rpg7HourBreakdown.clearReviewReserveHours.toFixed(1)} hrs
+                        </p>
+                        <p className="text-[10px] text-[#303841]/55">
+                          Protected buffer for review clearances
+                        </p>
                       </div>
                     </>
                   )}
                 </div>
-              )}
+              </div>
             </div>
-          )}
+          </div>
         </div>
       </section>
 
-      {/* 02. Supporting Documents Upload & Gemini 2.5 Flash Auto-Fill */}
-      <section className="rounded-lg border border-[#303841]/15 bg-white overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 bg-[#303841] px-6 py-3.5 text-white">
-          <div>
-            <h2 className="text-sm font-bold">02. Supporting Documents Upload &amp; AI Auto-Fill</h2>
-            <p className="text-xs text-[#EFE8DD]/75">
-              Attach Draft Financial Statements, PY Audited FS, PY Invoices, or Quotations (PDF, Excel, CSV, Image).
-            </p>
-          </div>
-          <button
-            type="button"
-            disabled={readOnly || isExtracting || engagement.documents.length === 0}
-            onClick={handleAiAutoFill}
-            className="inline-flex items-center gap-1.5 rounded-md bg-[#FF5722] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#e64a19] disabled:opacity-45 whitespace-nowrap"
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            {isExtracting ? 'Extracting with Gemini 2.5 Flash...' : 'Auto-Fill from Uploaded Documents'}
-          </button>
-        </div>
-
-        <div className="p-6 space-y-4">
-          <div className="flex flex-wrap items-center gap-3">
-            <select
-              disabled={readOnly}
-              value={uploadCategory}
-              onChange={(e) => setUploadCategory(e.target.value as DocumentCategory)}
-              className="rounded-md border border-[#303841]/25 bg-white px-3 py-2 text-xs font-semibold text-[#303841]"
-            >
-              {(Object.keys(DOC_CATEGORY_LABELS) as DocumentCategory[])
-                .filter((cat) => !(isFinance && cat === 'CY_QUOTATION'))
-                .map((cat) => (
-                  <option key={cat} value={cat}>
-                    {DOC_CATEGORY_LABELS[cat]}
-                  </option>
-                ))}
-            </select>
-
-            <label
-              className={`inline-flex items-center gap-1.5 rounded-md border border-[#303841]/30 bg-[#EFE8DD]/55 px-3.5 py-2 text-xs font-semibold text-[#303841] ${
-                readOnly ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer hover:bg-[#EFE8DD]'
-              }`}
-            >
-              <Upload className="h-3.5 w-3.5 text-[#76ABAE]" />
-              Upload File(s)
-              <input
-                type="file"
-                multiple
-                disabled={readOnly}
-                accept=".pdf,.xlsx,.xls,.csv,.jpg,.jpeg,.png,.webp,.txt"
-                onChange={handleUploadFiles}
-                className="hidden"
-              />
-            </label>
-          </div>
-
-          {extractNotes && (
-            <div className="rounded-md border border-[#76ABAE]/45 bg-[#76ABAE]/10 p-3 text-xs text-[#303841]">
-              <strong>AI Extraction Note:</strong> {extractNotes}
-            </div>
-          )}
-
-          {extractError && (
-            <div className="rounded-md border border-[#FF5722]/45 bg-[#FF5722]/10 p-3 text-xs text-[#303841]">
-              {extractError}
-            </div>
-          )}
-
-          {engagement.documents.length > 0 && (
-            <div className="divide-y divide-[#EFE8DD] rounded-md border border-[#EFE8DD]">
-              {engagement.documents.map((doc) => (
-                <div
-                  key={doc.id}
-                  className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
-                >
-                  <div>
-                    <p className="font-semibold text-[#303841]">{doc.file_name}</p>
-                    <p className="text-[11px] text-[#303841]/60">
-                      {DOC_CATEGORY_LABELS[doc.category]} · {(doc.file_size_bytes / 1024).toFixed(1)} KB
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <a
-                      href={doc.data_url}
-                      download={doc.file_name}
-                      className="rounded border border-[#303841]/25 px-2.5 py-1 text-[11px] font-semibold text-[#303841] hover:bg-[#EFE8DD]"
-                    >
-                      Download
-                    </a>
-                    {!readOnly && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onUpdateEngagement({
-                            ...engagement,
-                            documents: engagement.documents.filter((d) => d.id !== doc.id),
-                          })
-                        }
-                        className="rounded p-1 text-[#FF5722] hover:bg-[#FF5722]/10"
-                        aria-label="Delete uploaded file"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </section>
-
-      {/* 03. AUDIT-ONLY SETUP MODULES (Strictly Hidden for Accounts & Finance!) */}
+      {/* AUDIT-ONLY SETUP MODULES (Strictly Hidden for Accounts & Finance!) */}
       {isAudit && (
         <>
-          {/* A. Engagement Team Builder */}
+          {/* Engagement Team Builder */}
           <section className="rounded-lg border border-[#303841]/15 bg-white overflow-hidden">
             <div className="bg-[#303841] px-6 py-3.5 text-white flex items-center justify-between">
               <h2 className="text-sm font-bold">
-                03A. Audit Engagement Team Builder &amp; Row-Level Access Privacy
+                Audit Engagement Team Builder &amp; Row-Level Access Privacy
               </h2>
               <span className="text-xs text-[#EFE8DD]/75">
                 Assign multiple Job PIC(s), 1st Reviewer(s), and 2nd Reviewer(s)
@@ -1178,11 +3114,11 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
             </div>
           </section>
 
-          {/* B. Section Time Budget Planner (70% Fieldwork / 10% Reserve / 90% Cap) */}
+          {/* Section Time Budget Planner (70% Fieldwork / 10% Reserve / 90% Cap) */}
           <section className="rounded-lg border border-[#303841]/15 bg-white overflow-hidden">
             <div className="bg-[#303841] px-6 py-3.5 text-white flex items-center justify-between">
               <h2 className="text-sm font-bold">
-                03B. Audit Section Time Budget Planner (10% Clear Review Reserve &amp; 90% Cap)
+                Audit Section Time Budget Planner (10% Clear Review Reserve &amp; 90% Cap)
               </h2>
               <span className="font-mono text-xs text-[#EFE8DD]/80 tabular-nums">
                 Executor Rate: {engagement.time_budget.executor_tier} (RM{' '}
@@ -1208,13 +3144,13 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
             </div>
           </section>
 
-          {/* C. Auto-Milestone Planner & Extensions */}
+          {/* Auto-Milestone Planner & Extensions */}
           <section className="rounded-lg border border-[#303841]/15 bg-white overflow-hidden">
             <div className="bg-[#303841] px-6 py-3.5 text-white flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Calendar className="h-4 w-4 text-[#76ABAE]" />
                 <h2 className="text-sm font-bold">
-                  03C. Sequential Working-Day Auto-Milestone Planner
+                  Sequential Working-Day Auto-Milestone Planner
                 </h2>
               </div>
               <span className="font-mono text-xs text-[#EFE8DD]/80 tabular-nums">
@@ -1223,10 +3159,10 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
             </div>
 
             <div className="p-6 space-y-5">
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                 <div>
                   <label className="block text-xs font-semibold text-[#303841]">
-                    Commencement Date
+                    Job Commence Date
                   </label>
                   <input
                     type="date"
@@ -1243,10 +3179,13 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                     }
                     className="mt-1 w-full rounded-md border border-[#303841]/25 px-3 py-2 font-mono text-xs disabled:bg-[#EFE8DD]/40"
                   />
+                  <p className="mt-1 text-[10px] text-[#303841]/60">
+                    Fieldwork start date for working-day count.
+                  </p>
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-[#303841]">
-                    Target Completion Date (Triggers Auto Working-Day Chain)
+                    Target Completion Date (Auto Working-Day Chain)
                   </label>
                   <input
                     type="date"
@@ -1255,6 +3194,33 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                     onChange={(e) => handleTargetDateChange(e.target.value)}
                     className="mt-1 w-full rounded-md border border-[#303841]/25 px-3 py-2 font-mono text-xs disabled:bg-[#EFE8DD]/40"
                   />
+                  <p className="mt-1 text-[10px] text-[#303841]/60">
+                    Triggers sequential review &amp; draft milestones.
+                  </p>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#303841]">
+                    Independence Declaration Date
+                  </label>
+                  <input
+                    type="date"
+                    disabled={readOnly}
+                    value={engagement.independence.declaration_date || ''}
+                    onChange={(e) =>
+                      onUpdateEngagement({
+                        ...engagement,
+                        updated_at: new Date().toISOString(),
+                        independence: {
+                          ...engagement.independence,
+                          declaration_date: e.target.value,
+                        },
+                      })
+                    }
+                    className="mt-1 w-full rounded-md border border-[#76ABAE] bg-[#76ABAE]/5 px-3 py-2 font-mono text-xs text-[#303841] disabled:bg-[#EFE8DD]/40"
+                  />
+                  <p className="mt-1 text-[10px] text-[#76ABAE] font-medium">
+                    Bound to Ing Wang &amp; Co. letter Date &amp; team e-signatures.
+                  </p>
                 </div>
               </div>
 
@@ -1421,124 +3387,121 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
               )}
             </div>
           </section>
-
-          {/* D. Letter of Independence Card */}
-          <section className="rounded-lg border border-[#303841]/15 bg-white p-5 flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <h3 className="text-sm font-bold text-[#303841]">
-                03D. Letter of Independence Declaration &amp; E-Signature Tracking
-              </h3>
-              <p className="mt-0.5 text-xs text-[#303841]/70">
-                {indDeclarations.length > 0
-                  ? `${confirmedInd} / ${indDeclarations.length} team members have confirmed e-signatures. Printable anytime.`
-                  : 'Auto-generates upon Audit engagement submission and emails confirmation links to assigned team members.'}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => onOpenIndependenceModal(engagement.engagement_id)}
-              className="inline-flex items-center gap-1.5 rounded-md bg-[#303841] px-4 py-2 text-xs font-semibold text-white hover:bg-[#232a31] whitespace-nowrap"
-            >
-              <FileSignature className="h-3.5 w-3.5 text-[#76ABAE]" />
-              Open &amp; E-Sign Declaration
-            </button>
-          </section>
         </>
       )}
 
-      {/* Accounts & Finance Notice + Executor Pool Card */}
-      {!isAudit && (
-        <section className="rounded-lg border border-[#76ABAE]/45 bg-white p-5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h3 className="text-sm font-bold text-[#303841]">
-                {getDepartmentLabel(engagement.department)} Direct Routing Policy
-              </h3>
-              <p className="text-xs text-[#303841]/70">
-                Audit-only modules (26-section budget, working-day milestones, Independence declaration, L1 Manager review, and Audit Admin handover) are excluded. Submissions route directly to Level 2 Partner.
-              </p>
-            </div>
-            <span className="font-mono text-xs font-semibold text-[#76ABAE]">
-              Active Pool: {formatRM(engagement.time_budget.active_engagement_fee)}
-            </span>
-          </div>
-        </section>
-      )}
-
-      {/* 04. Actual Time Cost Entries Summary */}
-      <section className="rounded-lg border border-[#303841]/15 bg-white p-5 flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h3 className="text-sm font-bold text-[#303841]">
-            04. Actual Recorded Time Costs ({engTimeEntries.length} entries)
-          </h3>
-          <p className="mt-0.5 text-xs text-[#303841]/70 font-mono tabular-nums">
-            Actual Hours: <strong>{actualHours.toFixed(1)} hrs</strong> · Actual Time Cost:{' '}
-            <strong>{formatRM(actualCost)}</strong>
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={onOpenTimeLedger}
-          className="rounded-md border border-[#303841]/25 bg-[#EFE8DD]/55 px-4 py-2 text-xs font-semibold text-[#303841] hover:bg-[#EFE8DD] whitespace-nowrap"
-        >
-          Log Time Entry / Open Ledger
-        </button>
-      </section>
-
-      {/* 05. Submission & Two-Level Workflow Controls */}
-      {access.canSubmit && (
-        <section className="rounded-lg border border-[#FF5722]/35 bg-white p-5 flex flex-wrap items-center justify-between gap-4">
-          <div className="space-y-1">
+      {/* Actual Time Cost Entries Summary (Audit Only) */}
+      {isAudit && (
+        <section className="rounded-lg border border-[#303841]/15 bg-white p-5 flex flex-wrap items-center justify-between gap-4">
+          <div>
             <h3 className="text-sm font-bold text-[#303841]">
-              {engagement.approvals.return_origin === 'LEVEL_2'
-                ? 'Resubmit Directly to Level 2 Partner'
-                : isAudit
-                ? 'Submit to Level 1 Audit Manager'
-                : `Submit Directly to Level 2 Partner (${getDepartmentLabel(engagement.department)})`}
+              Actual Recorded Time Costs ({engTimeEntries.length} entries)
             </h3>
-            <p className="text-xs text-[#303841]/70">
-              {isOverCap
-                ? `Cannot submit: Planned hours (${engagement.time_budget.total_planned_hours.toFixed(
-                    1
-                  )}) exceed 90% cap (${engagement.time_budget.allowed_hours_cap.toFixed(1)}).`
-                : engagement.approvals.return_origin === 'LEVEL_2'
-                ? 'Previously returned by Partner (Level 2) — resubmission skips Level 1 directly back to Partner.'
-                : isAudit
-                ? 'Automatically generates Letter of Independence, notifies team members via Email Outbox, and routes to Level 1 Manager.'
-                : 'Bypasses Level 1 Manager review and routes directly to Partner for CY Fee & MBRS Fee decision.'}
+            <p className="mt-0.5 text-xs text-[#303841]/70 font-mono tabular-nums">
+              Actual Hours: <strong>{actualHours.toFixed(1)} hrs</strong> · Actual Time Cost:{' '}
+              <strong>{formatRM(actualCost)}</strong>
             </p>
           </div>
           <button
             type="button"
-            disabled={!canSubmitValidation}
-            onClick={() => onSubmitEngagement(engagement)}
-            className="inline-flex items-center gap-1.5 rounded-md bg-[#FF5722] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#e64a19] disabled:opacity-45 whitespace-nowrap"
+            onClick={onOpenTimeLedger}
+            className="rounded-md border border-[#303841]/25 bg-[#EFE8DD]/55 px-4 py-2 text-xs font-semibold text-[#303841] hover:bg-[#EFE8DD] whitespace-nowrap"
           >
-            <Send className="h-3.5 w-3.5" />
-            {engagement.status === 'DRAFT' ? 'Submit Time Cost & Budget' : 'Resubmit Now'}
+            Log Time Entry / Open Ledger
           </button>
+        </section>
+      )}
+
+      {/* Submission & Two-Level Workflow Controls */}
+      {access.canSubmit && (
+        <section className="rounded-lg border border-[#FF5722]/35 bg-white p-5 flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1 max-w-2xl">
+            <h3 className="text-sm font-bold text-[#303841]">
+              {engagement.approvals.return_origin === 'LEVEL_2'
+                ? 'Resubmit Directly to Level 2 Partner'
+                : isAudit
+                ? 'Save Draft or Submit to Level 1 Audit Manager'
+                : `Save Draft or Submit Directly to Level 2 Partner (${getDepartmentLabel(engagement.department)})`}
+            </h3>
+            <p className="text-xs text-[#303841]/70">
+              {missingAuditFileNumber
+                ? 'Cannot submit yet: File Number is required for Audit submissions (e.g. AUD-1042 or F-208). You may still click Save Draft to keep partial progress.'
+                : missingFeeCategory
+                ? 'Cannot submit yet: Please tick at least one option under "Fee Type to be Confirmed *" in Job Commencement Profile. You may still click Save Draft to keep partial progress.'
+                : isOverCap
+                ? `Cannot submit yet: Planned hours (${engagement.time_budget.total_planned_hours.toFixed(
+                    1
+                  )}) exceed 90% cap (${engagement.time_budget.allowed_hours_cap.toFixed(1)}). You may still Save Draft while adjusting.`
+                : engagement.approvals.return_origin === 'LEVEL_2'
+                ? 'Previously returned by Partner (Level 2) — resubmission skips Level 1 directly back to Partner.'
+                : isAudit
+                ? 'Save Draft keeps partial profiles, uploads, team picks, hour plans, and time entries without sending emails. Submit triggers Independence e-sign emails and Level 1 review.'
+                : 'Save Draft stores partial work without notifying approvers. Submit routes directly to Partner for CY Fee & MBRS Fee decision.'}
+            </p>
+            {lastSavedAt && (
+              <p className="text-[11px] font-semibold text-[#76ABAE]">
+                Draft saved at {lastSavedAt} · No approval or e-signature notifications sent.
+              </p>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={handleExplicitSaveDraft}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#303841]/30 bg-white px-4 py-2.5 text-xs font-semibold text-[#303841] hover:bg-[#EFE8DD] whitespace-nowrap"
+            >
+              <Save className="h-3.5 w-3.5 text-[#76ABAE]" />
+              Save Draft
+            </button>
+            <button
+              type="button"
+              disabled={!canSubmitValidation}
+              onClick={() => onSubmitEngagement(engagement)}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#FF5722] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#e64a19] disabled:opacity-45 whitespace-nowrap"
+            >
+              <Send className="h-3.5 w-3.5" />
+              {engagement.status === 'DRAFT' ? 'Submit' : 'Resubmit Now'}
+            </button>
+          </div>
         </section>
       )}
 
       {/* Level 1 Audit Manager Review Box (AUDIT ONLY) */}
       {isAudit && engagement.status === 'PENDING_LEVEL_1' && (
-        <section className="rounded-lg border border-[#303841]/25 bg-white overflow-hidden">
-          <div className="bg-[#303841] px-6 py-3.5 text-white flex flex-wrap items-center justify-between gap-2">
+        <section className="rounded-xl border-2 border-[#76ABAE] border-l-[6px] bg-white overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#76ABAE]/30 bg-[#76ABAE]/15 px-4 py-1.5 text-[#303841]">
             <div>
-              <h3 className="text-sm font-bold">Level 1 Audit Manager Review Desk</h3>
-              <p className="text-xs text-[#EFE8DD]/75">
+              <h3 className="text-xs font-bold uppercase tracking-wide text-[#303841]">
+                Level 1 Audit Manager Review Desk — Ing Wang &amp; Co. (Firm No. AF-1499)
+              </h3>
+              <p className="text-[11px] text-[#303841]/75">
                 Verify section hour cap compliance, independence status, and attached financial statements before routing to Partner.
               </p>
             </div>
-            <button
-              type="button"
-              disabled={l1Verifying || engagement.documents.length === 0}
-              onClick={handleL1VerifyDocs}
-              className="inline-flex items-center gap-1.5 rounded bg-[#76ABAE] px-3 py-1.5 text-xs font-semibold text-[#303841] hover:bg-[#66989b] disabled:opacity-45 whitespace-nowrap"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              {l1Verifying ? 'Checking Docs...' : 'AI Verify Documents'}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {engagement.documents.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isZippingDocs}
+                  onClick={() => void handleBulkZipDownload()}
+                  className="inline-flex items-center gap-1.5 rounded border border-[#303841]/25 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#303841] hover:bg-[#EFE8DD] disabled:opacity-45 whitespace-nowrap"
+                >
+                  <Archive className="h-3.5 w-3.5 text-[#76ABAE]" />
+                  {isZippingDocs
+                    ? 'Preparing ZIP...'
+                    : `Download All (${engagement.documents.length}) .zip`}
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={l1Verifying || engagement.documents.length === 0}
+                onClick={handleL1VerifyDocs}
+                className="inline-flex items-center gap-1.5 rounded bg-[#76ABAE] px-2.5 py-1 text-[11px] font-semibold text-[#303841] hover:bg-[#66989b] disabled:opacity-45 whitespace-nowrap"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {l1Verifying ? 'Checking Docs...' : 'AI Verify Documents'}
+              </button>
+            </div>
           </div>
 
           <div className="p-6 space-y-4">
@@ -1581,6 +3544,22 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
 
             {access.canLevel1Review && (
               <div className="space-y-3">
+                {pendingAmendments.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#76ABAE] bg-[#76ABAE]/10 px-3.5 py-2.5 text-xs">
+                    <span className="font-semibold text-[#303841]">
+                      {pendingAmendments.length} unsaved approver amendment
+                      {pendingAmendments.length === 1 ? '' : 's'} — will be recorded upon Save Amendments or Level 1 Approval.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleSaveApproverAmendmentsClick}
+                      className="inline-flex items-center gap-1 rounded bg-[#303841] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#232a31]"
+                    >
+                      <Save className="h-3 w-3 text-[#76ABAE]" />
+                      Save Amendments
+                    </button>
+                  </div>
+                )}
                 <div>
                   <label className="block text-xs font-semibold text-[#303841]">
                     Level 1 Manager Review Notes (Forwarded to Partner)
@@ -1605,7 +3584,13 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                     <button
                       type="button"
                       disabled={!l1ReturnNote.trim()}
-                      onClick={() => onLevel1Return(engagement, l1ReturnNote.trim())}
+                      onClick={() =>
+                        onLevel1Return(
+                          engagement,
+                          l1ReturnNote.trim(),
+                          computePendingAmendmentsNow()
+                        )
+                      }
                       className="inline-flex items-center gap-1 rounded-md border border-[#303841]/30 bg-white px-3 py-2 text-xs font-semibold text-[#303841] hover:bg-[#EFE8DD] disabled:opacity-45 whitespace-nowrap"
                     >
                       <RotateCcw className="h-3.5 w-3.5 text-[#FF5722]" />
@@ -1614,7 +3599,13 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                   </div>
                   <button
                     type="button"
-                    onClick={() => onLevel1Approve(engagement, l1Notes.trim())}
+                    onClick={() =>
+                      onLevel1Approve(
+                        engagement,
+                        l1Notes.trim(),
+                        computePendingAmendmentsNow()
+                      )
+                    }
                     className="inline-flex items-center gap-1.5 rounded-md bg-[#FF5722] px-4 py-2 text-xs font-semibold text-white hover:bg-[#e64a19] whitespace-nowrap"
                   >
                     <CheckCircle2 className="h-4 w-4" />
@@ -1629,103 +3620,188 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
 
       {/* Level 2 Partner Pricing Desk */}
       {(engagement.status === 'PENDING_LEVEL_2' ||
-        (engagement.status === 'APPROVED_COMPLETED' &&
-          hasAnyRole(currentUser, ['PARTNER', 'SYSTEM_ADMIN']))) && (
-        <PartnerPricingDesk
-          engagement={engagement}
-          timeEntries={timeEntries}
-          canReview={access.canLevel2Review}
-          isSelfApprovalBlocked={access.isSelfApprovalBlocked}
-          onUpdateAiVerification={(res) =>
-            onUpdateEngagement({ ...engagement, ai_verification: res })
-          }
-          onApproveLevel2={(cy, mbrs, ny, reason) =>
-            onLevel2Approve(engagement, cy, mbrs, ny, reason)
-          }
-          onReturnLevel2={(note) => onLevel2Return(engagement, note)}
-          onOpenIndependenceModal={() => onOpenIndependenceModal(engagement.engagement_id)}
-        />
-      )}
-
-      {/* Audit Admin Stage-Gated Handover Card (AUDIT ONLY + APPROVED_COMPLETED) */}
-      {isAudit &&
-        engagement.status === 'APPROVED_COMPLETED' &&
-        hasAnyRole(currentUser, ['AUDIT_ADMIN', 'SYSTEM_ADMIN', 'PARTNER']) && (
-          <section className="rounded-lg border border-[#76ABAE] bg-white p-5 flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <div className="flex items-center gap-2">
-                <Lock className="h-4 w-4 text-[#76ABAE]" />
-                <h3 className="text-sm font-bold text-[#303841]">
-                  Audit Admin Handover · Proposed Audit Fee Letter (.docx)
-                </h3>
-              </div>
-              <p className="mt-1 text-xs text-[#303841]/75 font-mono tabular-nums">
-                Decided CY Audit Fee: <strong>{formatRM(engagement.approvals.decided_cy_audit_fee)}</strong> · MBRS Conversion Fee:{' '}
-                <strong>{formatRM(engagement.approvals.decided_mbrs_fee)}</strong>
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2.5">
+        engagement.status === 'APPROVED_COMPLETED') && (
+        <div className="space-y-3">
+          {access.canLevel2Review && pendingAmendments.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#76ABAE] bg-[#76ABAE]/15 px-4 py-2.5 text-xs">
+              <span className="font-semibold text-[#303841]">
+                {pendingAmendments.length} unsaved approver amendment
+                {pendingAmendments.length === 1 ? '' : 's'} ready to save before or alongside Level 2 Approval.
+              </span>
               <button
                 type="button"
-                onClick={async () => {
-                  const filename = await downloadProposedAuditFeeDocx(engagement);
-                  onAuditAdminDocxDownload(engagement, filename);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-md bg-[#303841] px-4 py-2 text-xs font-semibold text-white hover:bg-[#232a31] whitespace-nowrap"
+                onClick={handleSaveApproverAmendmentsClick}
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#303841] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#232a31]"
               >
-                <Download className="h-3.5 w-3.5 text-[#76ABAE]" />
-                Download .docx Fee Letter
+                <Save className="h-3.5 w-3.5 text-[#76ABAE]" />
+                Save Amendments ({pendingAmendments.length})
               </button>
-              {access.canAuditAdminHandover && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    onAuditAdminToggleCompleted(
-                      engagement,
-                      !engagement.approvals.audit_admin_work_completed
-                    )
-                  }
-                  className={`inline-flex items-center gap-1.5 rounded-md border px-3.5 py-2 text-xs font-semibold whitespace-nowrap ${
-                    engagement.approvals.audit_admin_work_completed
-                      ? 'border-[#76ABAE] bg-[#76ABAE]/15 text-[#303841]'
-                      : 'border-[#FF5722]/45 bg-[#FF5722]/10 text-[#FF5722]'
-                  }`}
-                >
-                  {engagement.approvals.audit_admin_work_completed ? (
-                    <CheckSquare className="h-4 w-4 text-[#76ABAE]" />
-                  ) : (
-                    <Square className="h-4 w-4" />
-                  )}
-                  {engagement.approvals.audit_admin_work_completed
-                    ? 'Work Completed'
-                    : 'Mark Work Completed'}
-                </button>
-              )}
             </div>
-          </section>
-        )}
+          )}
+          <PartnerPricingDesk
+            engagement={engagement}
+            timeEntries={timeEntries}
+            canReview={access.canLevel2Review}
+            isSelfApprovalBlocked={access.isSelfApprovalBlocked}
+            onUpdateAiVerification={(res) =>
+              onUpdateEngagement({ ...engagement, ai_verification: res })
+            }
+            onApproveLevel2={(payload) =>
+              onLevel2Approve(engagement, payload, computePendingAmendmentsNow())
+            }
+            onReturnLevel2={(note) =>
+              onLevel2Return(engagement, note, computePendingAmendmentsNow())
+            }
+            onOpenIndependenceModal={() => onOpenIndependenceModal(engagement.engagement_id)}
+          />
+        </div>
+      )}
 
-      {/* Danger Zone & Immutable Activity Audit Trail */}
-      <DangerZonePanel
-        engagementId={engagement.engagement_id}
-        engagementName={engagement.client_info.client_name || engagement.engagement_id}
-        userRole={currentUser.roles}
-        engagementStatus={engagement.status}
-        onDeleteEngagement={onDeleteEngagement}
-        onResetBudgetHours={onResetBudgetHours}
-      />
+      {/* Approval & Amendment History Log (Visible to Engagement Team, Approvers & Admin) */}
+      {(engagement.status !== 'DRAFT' ||
+        (engagement.amendment_history && engagement.amendment_history.length > 0)) && (
+        <section className="rounded-lg border border-[#303841]/15 bg-white p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#EFE8DD] pb-3">
+            <div className="flex items-center gap-2">
+              <History className="h-4 w-4 text-[#76ABAE]" />
+              <div>
+                <h3 className="text-sm font-bold text-[#303841]">
+                  Approval &amp; Amendment History Log
+                </h3>
+                <p className="text-[11px] text-[#303841]/65">
+                  Transparent record of workflow submissions, Level 1 / Level 2 decisions, and direct approver field corrections
+                </p>
+              </div>
+            </div>
+            <span className="font-mono text-[11px] font-semibold text-[#303841]/70">
+              {(engagement.amendment_history || []).length} field amendment
+              {(engagement.amendment_history || []).length === 1 ? '' : 's'} recorded
+            </span>
+          </div>
 
+          {/* Workflow Milestone Summary */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-xs">
+            <div className="rounded-md border border-[#EFE8DD] bg-[#EFE8DD]/25 p-3">
+              <p className="text-[10px] font-bold uppercase tracking-wide text-[#303841]/60">
+                Submitted
+              </p>
+              <p className="mt-1 font-semibold text-[#303841]">
+                {engagement.approvals.submitted_by_name || '—'}
+              </p>
+              <p className="mt-0.5 font-mono text-[10px] text-[#303841]/60">
+                {engagement.approvals.submitted_at
+                  ? new Date(engagement.approvals.submitted_at).toLocaleString('en-MY')
+                  : 'Not yet submitted'}
+              </p>
+            </div>
+
+            {isAudit && (
+              <div className="rounded-md border border-[#EFE8DD] bg-[#EFE8DD]/25 p-3">
+                <p className="text-[10px] font-bold uppercase tracking-wide text-[#303841]/60">
+                  Level 1 Manager Review
+                </p>
+                <p className="mt-1 font-semibold text-[#303841]">
+                  {engagement.approvals.manager_approved
+                    ? engagement.approvals.manager_approver_name
+                    : 'Pending / Not Approved'}
+                </p>
+                <p className="mt-0.5 font-mono text-[10px] text-[#303841]/60">
+                  {engagement.approvals.manager_approved_at
+                    ? new Date(engagement.approvals.manager_approved_at).toLocaleString('en-MY')
+                    : '—'}
+                </p>
+              </div>
+            )}
+
+            <div className="rounded-md border border-[#EFE8DD] bg-[#EFE8DD]/25 p-3">
+              <p className="text-[10px] font-bold uppercase tracking-wide text-[#303841]/60">
+                Level 2 Partner Approval
+              </p>
+              <p className="mt-1 font-semibold text-[#303841]">
+                {engagement.approvals.partner_approved
+                  ? engagement.approvals.partner_approver_name
+                  : 'Pending / Not Finalized'}
+              </p>
+              <p className="mt-0.5 font-mono text-[10px] text-[#303841]/60">
+                {engagement.approvals.partner_approved_at
+                  ? new Date(engagement.approvals.partner_approved_at).toLocaleString('en-MY')
+                  : '—'}
+              </p>
+            </div>
+          </div>
+
+          {/* Field-Level Approver Amendments */}
+          {(engagement.amendment_history || []).length > 0 ? (
+            <div className="divide-y divide-[#EFE8DD] rounded-md border border-[#EFE8DD] max-h-80 overflow-y-auto">
+              {[...(engagement.amendment_history || [])]
+                .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+                .map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="px-4 py-3 flex flex-wrap items-start justify-between gap-3 text-xs bg-white hover:bg-[#EFE8DD]/15"
+                  >
+                    <div className="space-y-1 min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+                            entry.stage === 'PENDING_LEVEL_1'
+                              ? 'bg-[#76ABAE]/20 text-[#303841]'
+                              : 'bg-[#FF5722]/15 text-[#FF5722]'
+                          }`}
+                        >
+                          {entry.actor_role_label}
+                        </span>
+                        <span className="font-bold text-[#303841]">{entry.field_label}</span>
+                      </div>
+                      <p className="text-[#303841]/85">{entry.summary}</p>
+                      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                        <span className="rounded bg-[#EFE8DD]/70 px-1.5 py-0.5 text-[#303841]/75 line-through">
+                          {entry.old_value}
+                        </span>
+                        <span className="text-[#303841]/50">→</span>
+                        <span className="rounded bg-[#76ABAE]/20 px-1.5 py-0.5 font-semibold text-[#303841]">
+                          {entry.new_value}
+                        </span>
+                      </div>
+                    </div>
+                    <span className="font-mono text-[10px] text-[#303841]/55 whitespace-nowrap tabular-nums">
+                      {new Date(entry.timestamp).toLocaleString('en-MY')}
+                    </span>
+                  </div>
+                ))}
+            </div>
+          ) : (
+            <p className="text-xs text-[#303841]/55">
+              No post-submission field amendments recorded by Level 1 or Level 2 approvers.
+            </p>
+          )}
+        </section>
+      )}
+
+      {/* Immutable Activity Audit Trail (System Admin Only) */}
       <AuditTrailPanel
         logs={auditLogs}
         userRole={currentUser.roles.join(',')}
         engagementId={engagement.engagement_id}
       />
 
-      {showPdfModal && (
+      {/* Danger Zone / Record Deletion — Strictly at the very bottom of the job page */}
+      <DangerZonePanel
+        engagement={engagement}
+        currentUser={currentUser}
+        linkedTimeEntriesCount={engTimeEntries.length}
+        partnerPasswordConfigured={partnerPasswordConfigured}
+        onClaimPartnerPassword={onClaimPartnerPassword}
+        onDeleteEngagement={onDeleteEngagement}
+        onResetBudgetHours={onResetBudgetHours}
+      />
+
+      {pdfModalMode && (
         <BudgetSummaryPdfModal
           engagement={engagement}
           timeEntries={timeEntries}
-          onClose={() => setShowPdfModal(false)}
+          mode={pdfModalMode}
+          onClose={() => setPdfModalMode(null)}
         />
       )}
 
@@ -1733,6 +3809,15 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
         <FeeIncreaseLetterModal
           engagement={engagement}
           onClose={() => setShowLetterModal(false)}
+        />
+      )}
+
+      {previewDoc && (
+        <DocumentPreviewModal
+          doc={previewDoc}
+          engagementId={engagement.engagement_id}
+          categoryLabel={DOC_CATEGORY_LABELS[previewDoc.category]}
+          onClose={() => setPreviewDoc(null)}
         />
       )}
     </div>

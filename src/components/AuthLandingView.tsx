@@ -305,10 +305,10 @@ export const AuthLandingView: React.FC<AuthLandingViewProps> = ({
           {/* Header Banner */}
           <div className="bg-[#303841] px-6 py-5 text-white">
             <p className="text-[11px] font-semibold uppercase tracking-wider text-[#76ABAE]">
-              Meridian Audit PLT · SS V4 &amp; V5
+              Ing Wang &amp; Co. (AF-1499) | TJW Group · SS V4 &amp; V5
             </p>
             <h1 className="mt-1 text-lg font-bold tracking-tight">
-              Time Costs &amp; Budget Governance Portal
+              Time Cost &amp; Engagement System
             </h1>
             <p className="mt-1 text-xs text-[#EFE8DD]/80">
               Mandatory 6-digit 2FA Security · 5-Attempt Lockout Policy

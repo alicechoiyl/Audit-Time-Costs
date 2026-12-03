@@ -1,13 +1,19 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, Type } from '@google/genai';
 import dotenv from 'dotenv';
-import type { AiVerificationResult, AuditLogEntry } from './src/types/audit.ts';
+import type {
+  AiVerificationResult,
+  AuditLogEntry,
+  DeletedSubmissionBackup,
+} from './src/types/audit.ts';
 import {
   CAN_DELETE_AUDIT_LOGS,
   CAN_PURGE_AUDIT_LOGS,
   canAccessDangerZone,
   canDeleteEngagement,
+  canManageDeletedBackups,
   canViewAuditTrail,
 } from './src/utils/permissions.ts';
 import {
@@ -19,6 +25,156 @@ import {
 dotenv.config();
 
 const serverAuditLogs: AuditLogEntry[] = [];
+const serverDeletedBackups: DeletedSubmissionBackup[] = [];
+
+interface PurgeOtpRecord {
+  code: string;
+  actorId: string;
+  expiresAt: number;
+  attempts: number;
+}
+const purgeOtpStore = new Map<string, PurgeOtpRecord>();
+
+interface PartnerCredentialRecord {
+  salt: string;
+  hash: string;
+  failedAttempts: number;
+  locked: boolean;
+}
+const partnerCredentialStore = new Map<string, PartnerCredentialRecord>();
+const MAX_PARTNER_AUTH_ATTEMPTS = 5;
+
+function timingSafeStringMatch(expected: string, provided: string): boolean {
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(provided, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function hashServerScrypt(password: string, salt: string): string {
+  return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+function hashLegacyWebCryptoSha256(password: string, salt: string): string {
+  return crypto.createHash('sha256').update(`${salt}:${password}`).digest('hex');
+}
+
+function validateStrongPassword(password: string): string | null {
+  if (!password || password.length < 8) {
+    return 'Password must be at least 8 characters long.';
+  }
+  if (!/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/[0-9]/.test(password)) {
+    return 'Password must include uppercase, lowercase, and a numeric digit.';
+  }
+  return null;
+}
+
+function rolesInclude(roles: string | string[] | undefined, target: string): boolean {
+  if (!roles) return false;
+  if (Array.isArray(roles)) {
+    return roles.map((r) => String(r).toUpperCase()).includes(target);
+  }
+  return String(roles)
+    .split(',')
+    .map((r) => r.trim().toUpperCase())
+    .includes(target);
+}
+
+function verifyPartnerAuthorization(params: {
+  actorId: string;
+  providedPassword: string;
+  clientSalt?: string;
+  clientHash?: string;
+  clientFailedAttempts?: number;
+  clientLocked?: boolean;
+}): {
+  ok: boolean;
+  status: number;
+  error?: string;
+  failedAttempts: number;
+  locked: boolean;
+} {
+  const { actorId, providedPassword, clientSalt, clientHash, clientFailedAttempts = 0, clientLocked = false } = params;
+  const existing = partnerCredentialStore.get(actorId);
+  const currentAttempts = Math.max(existing?.failedAttempts ?? 0, Number(clientFailedAttempts) || 0);
+  const isCurrentlyLocked = Boolean(existing?.locked || clientLocked || currentAttempts >= MAX_PARTNER_AUTH_ATTEMPTS);
+
+  if (isCurrentlyLocked) {
+    return {
+      ok: false,
+      status: 423,
+      error: 'Partner account is LOCKED after 5 failed password attempts. Contact System Admin to unlock.',
+      failedAttempts: MAX_PARTNER_AUTH_ATTEMPTS,
+      locked: true,
+    };
+  }
+
+  const envPasscode = (process.env.PARTNER_ACTION_PASSCODE || '').trim();
+  const hasServerHash = Boolean(existing?.salt && existing?.hash);
+  const hasClientHash =
+    typeof clientSalt === 'string' &&
+    clientSalt.length > 0 &&
+    typeof clientHash === 'string' &&
+    /^[a-f0-9]{64}$/i.test(clientHash);
+
+  if (!envPasscode && !hasServerHash && !hasClientHash) {
+    return {
+      ok: false,
+      status: 412,
+      error: 'Partner password is not set yet. Configure your Partner password first.',
+      failedAttempts: currentAttempts,
+      locked: false,
+    };
+  }
+
+  let matched = false;
+  if (providedPassword) {
+    if (envPasscode && timingSafeStringMatch(envPasscode, providedPassword)) {
+      matched = true;
+    } else if (hasServerHash && existing) {
+      const candidate = hashServerScrypt(providedPassword, existing.salt);
+      if (timingSafeStringMatch(existing.hash, candidate)) {
+        matched = true;
+      }
+    } else if (hasClientHash && clientSalt && clientHash) {
+      const candidate = hashLegacyWebCryptoSha256(providedPassword, clientSalt);
+      if (timingSafeStringMatch(clientHash.toLowerCase(), candidate.toLowerCase())) {
+        matched = true;
+      }
+    }
+  }
+
+  if (!matched) {
+    const nextAttempts = currentAttempts + 1;
+    const locked = nextAttempts >= MAX_PARTNER_AUTH_ATTEMPTS;
+    if (existing) {
+      existing.failedAttempts = nextAttempts;
+      existing.locked = locked;
+    } else {
+      partnerCredentialStore.set(actorId, {
+        salt: '',
+        hash: '',
+        failedAttempts: nextAttempts,
+        locked,
+      });
+    }
+    return {
+      ok: false,
+      status: locked ? 423 : 403,
+      error: locked
+        ? 'Invalid Partner Password — Account LOCKED (5/5 failed attempts). Contact System Admin to unlock.'
+        : `Invalid Partner Password (${nextAttempts}/${MAX_PARTNER_AUTH_ATTEMPTS} failed attempts).`,
+      failedAttempts: nextAttempts,
+      locked,
+    };
+  }
+
+  if (existing) {
+    existing.failedAttempts = 0;
+    existing.locked = false;
+  }
+  return { ok: true, status: 200, failedAttempts: 0, locked: false };
+}
 
 function appendAuditLog(input: CreateAuditLogInput, prevHash?: string): AuditLogEntry {
   const resolvedPrevHash =
@@ -156,10 +312,104 @@ async function startServer() {
     });
   });
 
+  // Partner Password Status (never exposes secrets/hashes)
+  app.get('/api/auth/partner-password/status', (_req, res) => {
+    const claimedUserIds = Array.from(partnerCredentialStore.entries())
+      .filter(([, rec]) => Boolean(rec.hash))
+      .map(([id]) => id);
+    return res.json({
+      envConfigured: Boolean((process.env.PARTNER_ACTION_PASSCODE || '').trim()),
+      claimedUserIds,
+    });
+  });
+
+  // One-time First-Run Partner Password Setup (scrypt hashed on server)
+  app.post('/api/auth/partner-password/claim', (req, res) => {
+    const { currentUser, password, prevHash } = req.body || {};
+    if (!currentUser?.id) {
+      return res.status(401).json({ error: 'Unauthorized: Authenticated user context is required.' });
+    }
+    const userRoles = currentUser?.roles?.length ? currentUser.roles : currentUser?.role;
+    if (!rolesInclude(userRoles, 'PARTNER')) {
+      return res.status(403).json({
+        error: 'Forbidden: Only a Partner can configure a Partner authorization password.',
+      });
+    }
+
+    const existing = partnerCredentialStore.get(currentUser.id);
+    if (existing?.locked) {
+      return res.status(423).json({
+        error: 'Partner account is LOCKED. Contact System Admin to unlock before configuring a password.',
+      });
+    }
+    if (existing?.hash) {
+      return res.status(409).json({
+        error: 'Partner password is already configured for this account.',
+      });
+    }
+
+    const cleanPassword = typeof password === 'string' ? password : '';
+    const policyErr = validateStrongPassword(cleanPassword);
+    if (policyErr) {
+      return res.status(400).json({ error: policyErr });
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = hashServerScrypt(cleanPassword, salt);
+    partnerCredentialStore.set(currentUser.id, {
+      salt,
+      hash,
+      failedAttempts: 0,
+      locked: false,
+    });
+
+    const logEntry = appendAuditLog(
+      {
+        actorId: currentUser.id,
+        actorName: currentUser.name,
+        actorRole: Array.isArray(userRoles) ? userRoles.join(', ') : String(userRoles || 'PARTNER'),
+        action: 'PARTNER_PASSWORD_CONFIGURED',
+        entityType: 'SYSTEM',
+        entityId: currentUser.id,
+        clientName: 'Security Governance',
+        summary: `Partner ${currentUser.name} configured their Partner authorization password for Danger Zone controls`,
+      },
+      typeof prevHash === 'string' ? prevHash : undefined
+    );
+
+    return res.json({ ok: true, auditLog: logEntry });
+  });
+
+  // System Admin unlock endpoint to clear server-side Partner password lockout
+  app.post('/api/auth/partner-password/unlock', (req, res) => {
+    const { currentUser, targetUserId } = req.body || {};
+    const userRoles = currentUser?.roles?.length ? currentUser.roles : currentUser?.role;
+    if (!currentUser?.id || !rolesInclude(userRoles, 'SYSTEM_ADMIN')) {
+      return res.status(403).json({
+        error: 'Forbidden: Only System Admins can unlock Partner accounts.',
+      });
+    }
+    if (typeof targetUserId === 'string' && targetUserId.trim()) {
+      const existing = partnerCredentialStore.get(targetUserId.trim());
+      if (existing) {
+        existing.failedAttempts = 0;
+        existing.locked = false;
+      }
+    }
+    return res.json({ ok: true });
+  });
+
   // Danger Zone: Reset planned section hours
   app.post('/api/engagements/:id/reset-hours', (req, res) => {
     const engagementId = req.params.id;
-    const { currentUser, engagement, prevHash } = req.body || {};
+    const {
+      currentUser,
+      engagement,
+      reason,
+      partnerPassword,
+      partnerAuthProof,
+      prevHash,
+    } = req.body || {};
 
     const userRoles = currentUser?.roles?.length ? currentUser.roles : currentUser?.role;
     if (!currentUser || !canAccessDangerZone(userRoles)) {
@@ -168,7 +418,55 @@ async function startServer() {
       });
     }
 
+    const resetReason = typeof reason === 'string' ? reason.trim() : '';
+    if (!resetReason) {
+      return res.status(400).json({
+        error: 'Bad Request: A mandatory Reason for Resetting Hours is required.',
+      });
+    }
+
     const clientName = engagement?.clientName || engagement?.client_info?.client_name || engagementId;
+    const isPartnerActor = rolesInclude(userRoles, 'PARTNER');
+    let partnerPasswordVerified = false;
+
+    if (isPartnerActor) {
+      const verification = verifyPartnerAuthorization({
+        actorId: currentUser.id,
+        providedPassword: typeof partnerPassword === 'string' ? partnerPassword : '',
+        clientSalt: partnerAuthProof?.salt,
+        clientHash: partnerAuthProof?.hash,
+        clientFailedAttempts: currentUser.failed_login_attempts,
+        clientLocked: currentUser.is_locked,
+      });
+
+      if (!verification.ok) {
+        appendAuditLog(
+          {
+            actorId: currentUser.id,
+            actorName: currentUser.name,
+            actorRole: Array.isArray(userRoles) ? userRoles.join(', ') : String(userRoles),
+            action: verification.locked ? 'USER_LOCKED_OUT' : 'PARTNER_AUTH_FAILED',
+            entityType: 'ENGAGEMENT',
+            entityId: engagementId,
+            clientName,
+            summary: `Blocked Reset Hours on "${clientName}" — ${verification.error}`,
+            metadata: {
+              attemptedAction: 'RESET_PLANNED_HOURS',
+              failedAttempts: verification.failedAttempts,
+              locked: verification.locked,
+            },
+          },
+          typeof prevHash === 'string' ? prevHash : undefined
+        );
+        return res.status(verification.status).json({
+          error: verification.error,
+          failedAttempts: verification.failedAttempts,
+          locked: verification.locked,
+        });
+      }
+      partnerPasswordVerified = true;
+    }
+
     const logEntry = appendAuditLog(
       {
         actorId: currentUser.id,
@@ -178,56 +476,182 @@ async function startServer() {
         entityType: 'ENGAGEMENT',
         entityId: engagementId,
         clientName,
-        summary: `Reset all planned section hours and reverted "${clientName}" to Draft via Danger Zone`,
+        summary: `Reset all planned section hours and reverted "${clientName}" to Draft via Danger Zone${
+          partnerPasswordVerified ? ' (Partner Password Verified)' : ''
+        } — Reason: ${resetReason}`,
         metadata: {
           previousStatus: engagement?.status || 'DRAFT',
+          reason: resetReason,
+          partnerPasswordVerified,
         },
       },
       typeof prevHash === 'string' ? prevHash : undefined
     );
 
-    return res.json({ ok: true, auditLog: logEntry });
+    return res.json({ ok: true, partnerPasswordVerified, auditLog: logEntry });
   });
 
-  // Danger Zone: Delete engagement record (while auditLogs remains untouched)
+  // Role-based engagement deletion (Draft hard-delete for creator; Submitted soft-delete to backup archive for Partner)
   app.delete('/api/engagements/:id', (req, res) => {
     const engagementId = req.params.id;
-    const { currentUser, engagement, prevHash } = req.body || {};
+    const {
+      currentUser,
+      engagement,
+      backupSnapshot,
+      reason,
+      partnerPassword,
+      partnerAuthProof,
+      prevHash,
+    } = req.body || {};
+
+    if (!currentUser?.id) {
+      return res.status(401).json({
+        error: 'Unauthorized: Authenticated user context is required.',
+      });
+    }
 
     const userRoles = currentUser?.roles?.length ? currentUser.roles : currentUser?.role;
-    if (!currentUser || !canAccessDangerZone(userRoles)) {
-      return res.status(403).json({
-        error: 'Forbidden: Only Partner or System Admin can access the Danger Zone.',
-      });
-    }
-
-    const status = engagement?.status || 'DRAFT';
-    if (!canDeleteEngagement(userRoles, status)) {
-      return res.status(403).json({
-        error: 'Forbidden: Approved engagements can only be deleted by the Audit Partner.',
-      });
-    }
-
-    const clientName = engagement?.clientName || engagement?.client_info?.client_name || engagementId;
+    const status = String(engagement?.status || 'DRAFT');
+    const clientName =
+      engagement?.clientName || engagement?.client_info?.client_name || 'Untitled New Engagement';
+    const jobRef = engagement?.jobRef || engagementId;
     const proposedFee =
       engagement?.proposedFee ??
       engagement?.approvals?.decided_cy_audit_fee ??
       engagement?.prior_fees?.py_audit_fee ??
       null;
 
+    if (status === 'DRAFT') {
+      const isCreator =
+        currentUser.id === engagement?.createdById ||
+        (Boolean(engagement?.submittedById) && currentUser.id === engagement?.submittedById);
+      if (!canDeleteEngagement(userRoles, status, isCreator)) {
+        return res.status(403).json({
+          error: 'Forbidden: Only the creating Executor / Submitter can delete a Draft engagement.',
+        });
+      }
+
+      const logEntry = appendAuditLog(
+        {
+          actorId: currentUser.id,
+          actorName: currentUser.name,
+          actorRole: Array.isArray(userRoles) ? userRoles.join(', ') : String(userRoles || 'EXECUTOR'),
+          action: 'DRAFT_ENGAGEMENT_DELETED',
+          entityType: 'ENGAGEMENT',
+          entityId: engagementId,
+          clientName,
+          summary: `${currentUser.name} deleted Draft engagement "${clientName}" (${jobRef}) and all unsaved time entries`,
+          metadata: {
+            clientName,
+            jobRef,
+            deletedAt: new Date().toISOString(),
+            previousStatus: status,
+          },
+        },
+        typeof prevHash === 'string' ? prevHash : undefined
+      );
+
+      return res.json({ ok: true, deletedEngagementId: engagementId, auditLog: logEntry });
+    }
+
+    // Post-submission deletion: strictly Partner-only override -> soft-delete into Backup Archive
+    if (!canDeleteEngagement(userRoles, status, false)) {
+      return res.status(403).json({
+        error: 'Forbidden: Post-submission records can only be deleted by a Partner.',
+      });
+    }
+
+    const deletionReason = typeof reason === 'string' ? reason.trim() : '';
+    if (!deletionReason) {
+      return res.status(400).json({
+        error: 'Bad Request: A mandatory Deletion Reason is required for Partner deletion.',
+      });
+    }
+
+    const verification = verifyPartnerAuthorization({
+      actorId: currentUser.id,
+      providedPassword: typeof partnerPassword === 'string' ? partnerPassword : '',
+      clientSalt: partnerAuthProof?.salt,
+      clientHash: partnerAuthProof?.hash,
+      clientFailedAttempts: currentUser.failed_login_attempts,
+      clientLocked: currentUser.is_locked,
+    });
+
+    if (!verification.ok) {
+      appendAuditLog(
+        {
+          actorId: currentUser.id,
+          actorName: currentUser.name,
+          actorRole: Array.isArray(userRoles) ? userRoles.join(', ') : String(userRoles || 'PARTNER'),
+          action: verification.locked ? 'USER_LOCKED_OUT' : 'PARTNER_AUTH_FAILED',
+          entityType: 'ENGAGEMENT',
+          entityId: engagementId,
+          clientName,
+          summary: `Blocked Partner deletion of "${clientName}" (${jobRef}) — ${verification.error}`,
+          metadata: {
+            attemptedAction: 'DELETE_SUBMITTED_ENGAGEMENT',
+            jobRef,
+            failedAttempts: verification.failedAttempts,
+            locked: verification.locked,
+          },
+        },
+        typeof prevHash === 'string' ? prevHash : undefined
+      );
+      return res.status(verification.status).json({
+        error: verification.error,
+        failedAttempts: verification.failedAttempts,
+        locked: verification.locked,
+      });
+    }
+
+    const deletedAt = new Date().toISOString();
+    const backupId =
+      typeof backupSnapshot?.backup_id === 'string' && backupSnapshot.backup_id.trim()
+        ? backupSnapshot.backup_id.trim()
+        : `BKP-${Date.now().toString(36).toUpperCase()}`;
+
+    if (backupSnapshot && typeof backupSnapshot === 'object') {
+      const normalizedBackup: DeletedSubmissionBackup = {
+        ...backupSnapshot,
+        backup_id: backupId,
+        engagement_id: engagementId,
+        job_ref: jobRef,
+        client_name: clientName,
+        deleted_by_id: currentUser.id,
+        deleted_by_name: currentUser.name,
+        deleted_by_role: Array.isArray(userRoles) ? userRoles.join(', ') : String(userRoles || 'PARTNER'),
+        deletion_reason: deletionReason,
+        deleted_at: deletedAt,
+      };
+      const existingIdx = serverDeletedBackups.findIndex((b) => b.backup_id === backupId);
+      if (existingIdx >= 0) {
+        serverDeletedBackups[existingIdx] = normalizedBackup;
+      } else {
+        serverDeletedBackups.unshift(normalizedBackup);
+      }
+    }
+
     const logEntry = appendAuditLog(
       {
         actorId: currentUser.id,
         actorName: currentUser.name,
-        actorRole: Array.isArray(userRoles) ? userRoles.join(', ') : String(userRoles),
-        action: 'DANGER_ZONE_ENGAGEMENT_DELETED',
+        actorRole: Array.isArray(userRoles) ? userRoles.join(', ') : String(userRoles || 'PARTNER'),
+        action: 'PARTNER_SUBMISSION_DELETED',
         entityType: 'ENGAGEMENT',
         entityId: engagementId,
         clientName,
-        summary: `Permanently deleted engagement "${clientName}" via Danger Zone`,
+        summary: `Partner ${currentUser.name} soft-deleted submitted engagement "${clientName}" (${jobRef}) to System Admin Backup Archive (${backupId}) (Partner Password Verified) — Reason: ${deletionReason}`,
         metadata: {
+          backupId,
+          clientName,
+          jobRef,
+          partnerName: currentUser.name,
+          reason: deletionReason,
+          deletedAt,
+          partnerPasswordVerified: true,
           deletedEngagementSnapshot: {
             clientName,
+            jobRef,
             proposedFee,
             status,
           },
@@ -236,7 +660,212 @@ async function startServer() {
       typeof prevHash === 'string' ? prevHash : undefined
     );
 
-    return res.json({ ok: true, deletedEngagementId: engagementId, auditLog: logEntry });
+    return res.json({
+      ok: true,
+      softDeleted: true,
+      partnerPasswordVerified: true,
+      backupId,
+      deletedEngagementId: engagementId,
+      auditLog: logEntry,
+    });
+  });
+
+  // GET /api/deleted-backups — Strictly System Admin Only
+  app.get('/api/deleted-backups', requireAuth, (req: AuthenticatedRequest, res) => {
+    const rolesHeader = req.headers['x-user-roles'];
+    const roles =
+      typeof rolesHeader === 'string' && rolesHeader.trim()
+        ? rolesHeader.split(',').map((r) => r.trim())
+        : req.user?.role;
+
+    if (!canManageDeletedBackups(roles)) {
+      return res.status(403).json({
+        error: 'Forbidden: Only System Admins can access the Deleted Submissions Backup Archive.',
+      });
+    }
+
+    return res.json(serverDeletedBackups);
+  });
+
+  // POST /api/deleted-backups/:backupId/restore — Strictly System Admin Only
+  app.post('/api/deleted-backups/:backupId/restore', (req, res) => {
+    const { backupId } = req.params;
+    const { currentUser, backupSummary, prevHash } = req.body || {};
+
+    if (!currentUser?.id) {
+      return res.status(401).json({
+        error: 'Unauthorized: Authenticated user context is required.',
+      });
+    }
+
+    const userRoles = currentUser?.roles?.length ? currentUser.roles : currentUser?.role;
+    if (!canManageDeletedBackups(userRoles)) {
+      return res.status(403).json({
+        error: 'Forbidden: Only System Admins can restore deleted submissions from backup.',
+      });
+    }
+
+    const idx = serverDeletedBackups.findIndex((b) => b.backup_id === backupId);
+    const removed = idx >= 0 ? serverDeletedBackups.splice(idx, 1)[0] : null;
+    purgeOtpStore.delete(backupId);
+
+    const clientName = removed?.client_name || backupSummary?.clientName || 'Restored Engagement';
+    const jobRef = removed?.job_ref || backupSummary?.jobRef || backupId;
+    const engagementId = removed?.engagement_id || backupSummary?.engagementId || backupId;
+    const previousStatus = removed?.previous_status || backupSummary?.previousStatus || 'PENDING_LEVEL_1';
+
+    const logEntry = appendAuditLog(
+      {
+        actorId: currentUser.id,
+        actorName: currentUser.name,
+        actorRole: Array.isArray(userRoles) ? userRoles.join(', ') : String(userRoles || 'SYSTEM_ADMIN'),
+        action: 'SUBMISSION_RESTORED_FROM_BACKUP',
+        entityType: 'ENGAGEMENT',
+        entityId: engagementId,
+        clientName,
+        summary: `System Admin ${currentUser.name} restored "${clientName}" (${jobRef}) from Backup Archive (${backupId}) to status ${previousStatus}`,
+        metadata: {
+          backupId,
+          jobRef,
+          clientName,
+          restoredStatus: previousStatus,
+          restoredAt: new Date().toISOString(),
+        },
+      },
+      typeof prevHash === 'string' ? prevHash : undefined
+    );
+
+    return res.json({
+      ok: true,
+      restoredBackupId: backupId,
+      auditLog: logEntry,
+    });
+  });
+
+  // POST /api/deleted-backups/:backupId/request-purge-otp — Strictly System Admin Only (2FA)
+  app.post('/api/deleted-backups/:backupId/request-purge-otp', (req, res) => {
+    const { backupId } = req.params;
+    const { currentUser } = req.body || {};
+
+    if (!currentUser?.id) {
+      return res.status(401).json({
+        error: 'Unauthorized: Authenticated user context is required.',
+      });
+    }
+
+    const userRoles = currentUser?.roles?.length ? currentUser.roles : currentUser?.role;
+    if (!canManageDeletedBackups(userRoles)) {
+      return res.status(403).json({
+        error: 'Forbidden: Only System Admins can request permanent purge 2FA verification.',
+      });
+    }
+
+    const code = String(crypto.randomInt(100000, 999999));
+    const ttlSeconds = 300;
+    purgeOtpStore.set(backupId, {
+      code,
+      actorId: currentUser.id,
+      expiresAt: Date.now() + ttlSeconds * 1000,
+      attempts: 0,
+    });
+
+    return res.json({
+      ok: true,
+      backupId,
+      expiresInSeconds: ttlSeconds,
+      // Delivered to System Admin's in-app Email Outbox in this sandbox environment
+      outboxOtpCode: code,
+    });
+  });
+
+  // DELETE /api/deleted-backups/:backupId/purge — Strictly System Admin Only (Requires 2FA OTP + Retention Review)
+  app.delete('/api/deleted-backups/:backupId/purge', (req, res) => {
+    const { backupId } = req.params;
+    const { currentUser, otpCode, retentionNote, backupSummary, prevHash } = req.body || {};
+
+    if (!currentUser?.id) {
+      return res.status(401).json({
+        error: 'Unauthorized: Authenticated user context is required.',
+      });
+    }
+
+    const userRoles = currentUser?.roles?.length ? currentUser.roles : currentUser?.role;
+    if (!canManageDeletedBackups(userRoles)) {
+      return res.status(403).json({
+        error: 'Forbidden: Only System Admins can permanently purge archived backups.',
+      });
+    }
+
+    const cleanNote = typeof retentionNote === 'string' ? retentionNote.trim() : '';
+    if (!cleanNote) {
+      return res.status(400).json({
+        error: 'Bad Request: A mandatory retention review note is required before permanent purge.',
+      });
+    }
+
+    const cleanOtp = typeof otpCode === 'string' ? otpCode.trim() : '';
+    const record = purgeOtpStore.get(backupId);
+    if (!record || record.actorId !== currentUser.id) {
+      return res.status(400).json({
+        error: '2FA verification required: Request a fresh 6-digit OTP code before purging.',
+      });
+    }
+    if (Date.now() > record.expiresAt) {
+      purgeOtpStore.delete(backupId);
+      return res.status(400).json({
+        error: '2FA code expired. Please request a new 6-digit verification code.',
+      });
+    }
+    if (record.attempts >= 5) {
+      purgeOtpStore.delete(backupId);
+      return res.status(429).json({
+        error: 'Too many invalid 2FA attempts. Request a new verification code.',
+      });
+    }
+
+    if (!timingSafeStringMatch(record.code, cleanOtp)) {
+      record.attempts += 1;
+      return res.status(403).json({
+        error: `Invalid 2FA verification code (${5 - record.attempts} attempts remaining).`,
+      });
+    }
+
+    purgeOtpStore.delete(backupId);
+    const idx = serverDeletedBackups.findIndex((b) => b.backup_id === backupId);
+    const purged = idx >= 0 ? serverDeletedBackups.splice(idx, 1)[0] : null;
+
+    const clientName = purged?.client_name || backupSummary?.clientName || 'Archived Engagement';
+    const jobRef = purged?.job_ref || backupSummary?.jobRef || backupId;
+    const engagementId = purged?.engagement_id || backupSummary?.engagementId || backupId;
+
+    const logEntry = appendAuditLog(
+      {
+        actorId: currentUser.id,
+        actorName: currentUser.name,
+        actorRole: Array.isArray(userRoles) ? userRoles.join(', ') : String(userRoles || 'SYSTEM_ADMIN'),
+        action: 'DELETED_BACKUP_PERMANENTLY_PURGED',
+        entityType: 'ENGAGEMENT',
+        entityId: engagementId,
+        clientName,
+        summary: `System Admin ${currentUser.name} permanently purged backup "${clientName}" (${jobRef}, ${backupId}) after 2FA & retention review — Note: ${cleanNote}`,
+        metadata: {
+          backupId,
+          jobRef,
+          clientName,
+          retentionNote: cleanNote,
+          originalPartnerReason: purged?.deletion_reason || backupSummary?.deletionReason || '',
+          purgedAt: new Date().toISOString(),
+          verified2FA: true,
+        },
+      },
+      typeof prevHash === 'string' ? prevHash : undefined
+    );
+
+    return res.json({
+      ok: true,
+      purgedBackupId: backupId,
+      auditLog: logEntry,
+    });
   });
 
   // Gemini 2.5 Flash Financial Extraction
@@ -256,7 +885,7 @@ async function startServer() {
       }
 
       const prompt = `You are an expert Malaysian financial auditor assistant specializing in MIA audit documentation, SS V4/V5 Time Costing, and RPG 7 compliance.
-Analyze the attached client supporting documents (CY_DRAFT_FS, PY_AUDITED_FS, PY_INVOICE_FEE_NOTE, CY_QUOTATION, OTHER).
+Analyze the attached client supporting documents (CY_DRAFT_FS, PY_AUDITED_FS, PY_INVOICE_FEE_NOTE, PY_AUDIT_INVOICE, PY_TAX_INVOICE, PY_COMPILATION_INVOICE, CY_QUOTATION, TU_AUDIT_CONFIRMATION, TU_TAX_CONFIRMATION, TU_COMPILATION_CONFIRMATION, TU_COMBINED_CONFIRMATION, OTHER).
 Extract the following exact comparative figures:
 1. client_name: Company name if found.
 2. registration_no: Company registration number (e.g. SSM number) if found.
@@ -269,11 +898,16 @@ Extract the following exact comparative figures:
 9. cy_expenses: Current Year Total Operating Expenses EXCLUDING Cost of Sales / Direct Costs.
 10. py_audit_fee: Prior Year Statutory Audit Fee in RM (from PY Invoice / Fee Note or PY FS note) if present.
 11. py_tax_fee: Prior Year Tax Fee in RM if present.
-12. quotation_ref: CY Quotation reference number if quotation document is present.
-13. quotation_date: Quotation date in YYYY-MM-DD format if present.
-14. quoted_audit_fee: Quoted CY Audit/Engagement fee amount in RM if present.
-15. quoted_tax_fee: Quoted CY Tax fee amount in RM if present.
-16. extraction_notes: Brief accounting verification note explaining line-item mapping, exclusions, and source files used.
+12. py_compilation_fee: Prior Year Compilation Fee in RM if present.
+13. quotation_ref: CY Quotation reference number if quotation document is present.
+14. quotation_date: Quotation date in YYYY-MM-DD format if present.
+15. quoted_audit_fee: Quoted CY Audit/Engagement fee amount in RM if present.
+16. quoted_tax_fee: Quoted CY Tax fee amount in RM if present.
+17. quoted_compilation_fee: Quoted CY Compilation fee amount in RM if present.
+18. tu_confirmed_audit_fee: TU confirmed Current Year Audit Fee in RM (from TU confirmation email, fee schedule, or TU_*_CONFIRMATION documents) if present.
+19. tu_confirmed_tax_fee: TU confirmed Current Year Tax Fee in RM (from TU confirmation email, fee schedule, or TU_*_CONFIRMATION documents) if present.
+20. tu_confirmed_compilation_fee: TU confirmed Current Year Compilation Fee in RM (from TU confirmation email, fee schedule, or TU_*_CONFIRMATION documents) if present.
+21. extraction_notes: Brief accounting verification note explaining line-item mapping, exclusions, and source files used.
 
 Return strict JSON matching the schema. Return numbers as plain numbers in RM without currency symbols or commas. If a number is not found, return 0.`;
 
@@ -296,10 +930,15 @@ Return strict JSON matching the schema. Return numbers as plain numbers in RM wi
               cy_expenses: { type: Type.NUMBER },
               py_audit_fee: { type: Type.NUMBER },
               py_tax_fee: { type: Type.NUMBER },
+              py_compilation_fee: { type: Type.NUMBER },
               quotation_ref: { type: Type.STRING },
               quotation_date: { type: Type.STRING },
               quoted_audit_fee: { type: Type.NUMBER },
               quoted_tax_fee: { type: Type.NUMBER },
+              quoted_compilation_fee: { type: Type.NUMBER },
+              tu_confirmed_audit_fee: { type: Type.NUMBER },
+              tu_confirmed_tax_fee: { type: Type.NUMBER },
+              tu_confirmed_compilation_fee: { type: Type.NUMBER },
               extraction_notes: { type: Type.STRING },
             },
             required: [

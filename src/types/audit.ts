@@ -5,7 +5,6 @@ export type SystemRole =
   | 'REVIEWER'
   | 'MANAGER'
   | 'PARTNER'
-  | 'AUDIT_ADMIN'
   | 'SYSTEM_ADMIN';
 
 export type ExecutorTier = 'L1' | 'L2' | 'L3';
@@ -18,6 +17,59 @@ export type ActingCapacity =
   | 'PARTNER';
 
 export type UserRole = SystemRole;
+
+export type OptionalFeeStatus = 'CONFIRMED' | 'RANGE' | 'N_A' | 'TO_BE_DECIDED';
+
+export type PartnerFeeSourceTag =
+  | 'PY_SUGGESTED'
+  | 'QUOTE_SUGGESTED'
+  | 'TU_SUGGESTED'
+  | 'MANUAL_FIXED'
+  | 'MANUAL_RANGE'
+  | 'DEFERRED';
+
+export type TargetFeeCategory =
+  | 'AUDIT_FEE'
+  | 'COMPILATION_FEE'
+  | 'MBRS_CONVERSION_FEE'
+  | 'TAX_FEE'
+  | 'MITRS_SUBMISSION_FEE';
+
+export interface PartnerFeeCategoryDecision {
+  mode: 'FIXED' | 'RANGE' | 'TO_BE_DECIDED';
+  fixedAmount: number | null;
+  rangeMin: number | null;
+  rangeMax: number | null;
+}
+
+export interface PartnerFeeDecisionPayload {
+  cyAuditFee: number | null;
+  cyAuditStatus?: OptionalFeeStatus;
+  cyAuditRangeMin?: number | null;
+  cyAuditRangeMax?: number | null;
+  cyAuditSource?: PartnerFeeSourceTag;
+  cyCompilationFee: number | null;
+  cyCompilationStatus?: OptionalFeeStatus;
+  cyCompilationRangeMin?: number | null;
+  cyCompilationRangeMax?: number | null;
+  cyCompilationSource?: PartnerFeeSourceTag;
+  mbrsFee: number | null;
+  mbrsStatus: OptionalFeeStatus;
+  mbrsRangeMin?: number | null;
+  mbrsRangeMax?: number | null;
+  mbrsSource?: PartnerFeeSourceTag;
+  taxFee: number | null;
+  taxStatus: OptionalFeeStatus;
+  taxRangeMin?: number | null;
+  taxRangeMax?: number | null;
+  taxSource?: PartnerFeeSourceTag;
+  mitrsFee: number | null;
+  mitrsStatus: OptionalFeeStatus;
+  mitrsRangeMin?: number | null;
+  mitrsRangeMax?: number | null;
+  mitrsSource?: PartnerFeeSourceTag;
+  varianceReason: string;
+}
 
 export interface StaffMember {
   id: string;
@@ -68,13 +120,42 @@ export type DocumentCategory =
   | 'CY_DRAFT_FS'
   | 'PY_AUDITED_FS'
   | 'PY_INVOICE_FEE_NOTE'
+  | 'PY_AUDIT_INVOICE'
+  | 'PY_COMPILATION_INVOICE'
+  | 'PY_MBRS_INVOICE'
+  | 'PY_TAX_INVOICE'
+  | 'PY_MITRS_INVOICE'
   | 'CY_QUOTATION'
+  | 'TU_AUDIT_CONFIRMATION'
+  | 'TU_COMPILATION_CONFIRMATION'
+  | 'TU_MBRS_CONFIRMATION'
+  | 'TU_TAX_CONFIRMATION'
+  | 'TU_MITRS_CONFIRMATION'
+  | 'TU_COMBINED_CONFIRMATION'
   | 'OTHER';
+
+export type DocumentSlotKey =
+  | 'financial_statements'
+  | 'invoice_audit'
+  | 'invoice_compilation'
+  | 'invoice_mbrs'
+  | 'invoice_tax'
+  | 'invoice_mitrs'
+  | 'invoice_combined'
+  | 'quotation'
+  | 'tu_confirmation_audit'
+  | 'tu_confirmation_compilation'
+  | 'tu_confirmation_mbrs'
+  | 'tu_confirmation_tax'
+  | 'tu_confirmation_mitrs'
+  | 'tu_confirmation_combined';
 
 export interface EngagementDocument {
   id: string;
   file_name: string;
   category: DocumentCategory;
+  slot_category?: DocumentSlotKey;
+  storage_key?: string;
   mime_type: string;
   file_size_bytes: number;
   data_url: string;
@@ -87,9 +168,11 @@ export interface IndependenceSignOff {
   user_id: string;
   user_name: string;
   user_email: string;
-  team_role: 'JOB_PIC' | 'FIRST_REVIEWER' | 'SECOND_REVIEWER';
+  team_role: 'JOB_PIC' | 'FIRST_REVIEWER' | 'SECOND_REVIEWER' | 'PARTNER';
+  position_title?: string;
   status: 'PENDING' | 'CONFIRMED';
   confirmed_at?: string;
+  declaration_date?: string;
   signature_hash?: string;
 }
 
@@ -189,6 +272,19 @@ export interface EngagementNotification {
   read_by: string[];
 }
 
+export interface ApproverAmendmentEntry {
+  id: string;
+  timestamp: string;
+  actor_id: string;
+  actor_name: string;
+  actor_role_label: 'Level 1 Manager' | 'Level 2 Partner' | 'System Admin';
+  stage: 'PENDING_LEVEL_1' | 'PENDING_LEVEL_2';
+  field_label: string;
+  old_value: string;
+  new_value: string;
+  summary: string;
+}
+
 export interface AuditEngagement {
   engagement_id: string;
   department: Department;
@@ -197,10 +293,19 @@ export interface AuditEngagement {
   updated_at: string;
   created_by_id: string;
   client_info: {
+    file_number?: string;
+    audit_start_year?: string;
     client_name: string;
     registration_no: string;
+    company_address?: string;
+    company_address_line1?: string;
+    company_address_line2?: string;
+    company_address_line3?: string;
+    company_address_line4?: string;
     fye_date: string;
     industry: string;
+    target_fee_category?: TargetFeeCategory;
+    target_fee_categories?: TargetFeeCategory[];
   };
   team_assignment: {
     pic_ids: string[];
@@ -228,19 +333,50 @@ export interface AuditEngagement {
     tax_handled_by_firm: boolean;
     tax_agent_external: boolean;
     py_tax_fee: number;
+    compilation_na?: boolean;
+    py_compilation_fee?: number;
+    mbrs_na?: boolean;
+    py_mbrs_fee?: number;
+    mitrs_na?: boolean;
+    py_mitrs_fee?: number;
   };
   quotation: {
     quotation_issued: boolean;
     quotation_type: QuotationType;
-    quotation_ref: string;
-    quotation_date: string;
+    quotation_ref?: string;
+    quotation_date?: string;
     tax_included: boolean;
     fixed_audit_fee: number;
     fixed_tax_fee: number;
+    fixed_compilation_fee?: number;
+    fixed_mbrs_fee?: number;
+    fixed_mitrs_fee?: number;
+    audit_is_range?: boolean;
+    compilation_is_range?: boolean;
+    mbrs_is_range?: boolean;
+    tax_is_range?: boolean;
+    mitrs_is_range?: boolean;
     range_audit_min: number;
     range_audit_max: number;
     range_tax_min: number;
     range_tax_max: number;
+    range_compilation_min?: number;
+    range_compilation_max?: number;
+    range_mbrs_min?: number;
+    range_mbrs_max?: number;
+    range_mitrs_min?: number;
+    range_mitrs_max?: number;
+  };
+  tu_confirmed_fees?: {
+    accounts_done_by_tu?: boolean;
+    audit_fee_na?: boolean;
+    audit_fee: number;
+    compilation_fee_na?: boolean;
+    compilation_fee: number;
+    mbrs_fee?: number;
+    tax_fee_na?: boolean;
+    tax_fee: number;
+    mitrs_fee?: number;
   };
   schedule: {
     commencement_date: string;
@@ -266,6 +402,7 @@ export interface AuditEngagement {
   };
   independence: {
     generated_at: string;
+    declaration_date?: string;
     declarations: IndependenceSignOff[];
   };
   ai_verification: AiVerificationResult;
@@ -286,8 +423,30 @@ export interface AuditEngagement {
     partner_approver_name: string;
     partner_approved_at: string;
     decided_cy_audit_fee: number | null;
+    decided_cy_audit_status?: OptionalFeeStatus;
+    decided_cy_audit_range_min?: number | null;
+    decided_cy_audit_range_max?: number | null;
+    decided_cy_audit_source?: PartnerFeeSourceTag;
+    decided_cy_compilation_fee?: number | null;
+    decided_cy_compilation_status?: OptionalFeeStatus;
+    decided_cy_compilation_range_min?: number | null;
+    decided_cy_compilation_range_max?: number | null;
+    decided_cy_compilation_source?: PartnerFeeSourceTag;
     decided_mbrs_fee: number | null;
-    decided_ny_audit_fee: number | null;
+    decided_mbrs_status?: OptionalFeeStatus;
+    decided_mbrs_range_min?: number | null;
+    decided_mbrs_range_max?: number | null;
+    decided_mbrs_source?: PartnerFeeSourceTag;
+    decided_tax_fee: number | null;
+    decided_tax_status?: OptionalFeeStatus;
+    decided_tax_range_min?: number | null;
+    decided_tax_range_max?: number | null;
+    decided_tax_source?: PartnerFeeSourceTag;
+    decided_mitrs_fee?: number | null;
+    decided_mitrs_status?: OptionalFeeStatus;
+    decided_mitrs_range_min?: number | null;
+    decided_mitrs_range_max?: number | null;
+    decided_mitrs_source?: PartnerFeeSourceTag;
     fee_variance_reason: string;
     last_return_note: string;
     last_returned_by: string;
@@ -296,6 +455,7 @@ export interface AuditEngagement {
     audit_admin_completed_by: string;
   };
   documents: EngagementDocument[];
+  amendment_history?: ApproverAmendmentEntry[];
 }
 
 export interface Rpg7TierBreakdown {
@@ -306,10 +466,11 @@ export interface Rpg7TierBreakdown {
 }
 
 export interface Rpg7ScaleResult {
-  basis: 'Gross Revenue' | 'Total Operating Expenses' | 'Total Assets (Excl. Intangibles)';
+  basis: 'Gross Revenue' | 'Total Expenses' | 'Total Assets (Excl. Intangibles)';
   inputAmount: number;
   recommendedFee: number;
   isNegotiableFloor: boolean;
+  isMinFloorApplied?: boolean;
   floorThreshold: number;
   breakdown: Rpg7TierBreakdown[];
 }
@@ -318,13 +479,31 @@ export interface Rpg7Summary {
   revenue: Rpg7ScaleResult;
   expenses: Rpg7ScaleResult;
   assets: Rpg7ScaleResult;
-  highestBenchmark: Rpg7ScaleResult;
+  topTwoBases: [Rpg7ScaleResult, Rpg7ScaleResult];
+  topTwoShortLabels: [string, string];
+  recommendedMinFee: number;
+  recommendedMinFeeExact: number;
+  isMinFloorApplied?: boolean;
+  activeBasisLabel: string;
+  highestBenchmark: {
+    basis: string;
+    inputAmount: number;
+    recommendedFee: number;
+    isNegotiableFloor: boolean;
+    floorThreshold: number;
+    breakdown: Rpg7TierBreakdown[];
+  };
   shortfallVsPy: number;
   recoveryPercent: number;
 }
 
 export type AuditActionType =
   | 'ENGAGEMENT_CREATED'
+  | 'ENGAGEMENT_DRAFT_SAVED'
+  | 'DRAFT_ENGAGEMENT_DELETED'
+  | 'PARTNER_SUBMISSION_DELETED'
+  | 'SUBMISSION_RESTORED_FROM_BACKUP'
+  | 'DELETED_BACKUP_PERMANENTLY_PURGED'
   | 'TIME_ENTRY_LOGGED'
   | 'SUBMITTED_TO_LEVEL_1'
   | 'SUBMITTED_TO_LEVEL_2'
@@ -333,8 +512,11 @@ export type AuditActionType =
   | 'LEVEL_1_RETURNED'
   | 'LEVEL_2_APPROVED'
   | 'LEVEL_2_RETURNED'
+  | 'APPROVER_AMENDMENTS_SAVED'
   | 'FIRST_EXTENSION'
   | 'SECOND_EXTENSION'
+  | 'FEE_LETTER_DOWNLOADED'
+  | 'ENGAGEMENT_WORK_COMPLETED'
   | 'AUDIT_ADMIN_DOCX_DOWNLOADED'
   | 'AUDIT_ADMIN_WORK_COMPLETED'
   | 'USER_UNLOCKED'
@@ -342,8 +524,30 @@ export type AuditActionType =
   | 'USER_REGISTERED'
   | 'USER_PASSWORD_RESET'
   | 'USER_LOCKED_OUT'
+  | 'PARTNER_PASSWORD_CONFIGURED'
+  | 'PARTNER_AUTH_FAILED'
   | 'DANGER_ZONE_HOURS_RESET'
   | 'DANGER_ZONE_ENGAGEMENT_DELETED';
+
+export interface DeletedSubmissionBackup {
+  backup_id: string;
+  engagement_id: string;
+  job_ref: string;
+  client_name: string;
+  department: Department;
+  previous_status: EngagementStatus;
+  deleted_by_id: string;
+  deleted_by_name: string;
+  deleted_by_role: string;
+  deletion_reason: string;
+  deleted_at: string;
+  proposed_fee: number | null;
+  total_actual_hours: number;
+  total_actual_cost_rm: number;
+  engagement_snapshot: AuditEngagement;
+  time_entries_snapshot: TimeCostEntry[];
+  notifications_snapshot?: EngagementNotification[];
+}
 
 export interface AuditLogEntry {
   id: string;

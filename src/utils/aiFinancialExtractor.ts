@@ -12,10 +12,15 @@ export interface ExtractedFinancials {
   cy_expenses: number;
   py_audit_fee?: number;
   py_tax_fee?: number;
+  py_compilation_fee?: number;
   quotation_ref?: string;
   quotation_date?: string;
   quoted_audit_fee?: number;
   quoted_tax_fee?: number;
+  quoted_compilation_fee?: number;
+  tu_confirmed_audit_fee?: number;
+  tu_confirmed_tax_fee?: number;
+  tu_confirmed_compilation_fee?: number;
   extraction_notes: string;
 }
 

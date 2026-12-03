@@ -1,8 +1,8 @@
+import { jsPDF } from 'jspdf';
 import {
   AlignmentType,
   BorderStyle,
   Document,
-  HeadingLevel,
   Packer,
   Paragraph,
   Table,
@@ -14,69 +14,169 @@ import {
 import type { AuditEngagement } from '../types/audit';
 import {
   calculateRpg7Summary,
-  calculateYoYPercent,
-  formatDateDisplay,
-  formatPercent,
+  extractFyeYear,
   formatRM,
+  getCompanyAddressLines,
+  getSafeReferenceFilenamePart,
+  resolveOptionalFeeDisplay,
 } from './rpg7';
+import { formatLongMalaysiaDate } from './independenceExporter';
 
-export async function downloadProposedAuditFeeDocx(
-  engagement: AuditEngagement
-): Promise<string> {
-  const rpg7 = calculateRpg7Summary(
+export const FEE_LETTER_COLOR_HEX = '1A1A1A';
+const FEE_LETTER_COLOR_RGB: [number, number, number] = [26, 26, 26];
+
+export const ING_WANG_LETTERHEAD = {
+  firmName: 'ING WANG & CO.',
+  firmNo: 'FIRM NO. AF-1499',
+  qualification: 'CHARTERED ACCOUNTANTS (M)',
+  addressLine: 'No. 23A, Jalan Sulam, Taman Sentosa, 80150 Johor Bahru, Johor, Malaysia.',
+  contactLine: 'Tel: 07- 338 1184 / 011-3178 1438      Email: aud@tjwang.com.my',
+} as const;
+
+export interface ProposedAuditFeeLetterData {
+  ourRef: string;
+  generationDate: string;
+  clientName: string;
+  registrationNo: string;
+  companyAddressLines: string[];
+  fyeLong: string;
+  fyeUpper: string;
+  auditStartYear: string;
+  cyAuditFeeFormatted: string;
+  mbrsFeeFormatted: string;
+  includeMbrsClause: boolean;
+  paragraph1: string;
+  paragraph2: string;
+  paragraph3Prefix: string;
+  paragraph3Year: string;
+  paragraph3Suffix: string;
+  paragraph4Prefix: string;
+  paragraph4AuditFee: string;
+  paragraph4Mid: string;
+  paragraph4MbrsFee: string;
+  paragraph4Mid2: string;
+  paragraph4Fye: string;
+  paragraph4Suffix: string;
+  paragraph5: string;
+  paragraph6: string;
+}
+
+function formatCurrentGenerationDate(now = new Date()): string {
+  const day = now.getDate();
+  const month = now.toLocaleString('en-GB', { month: 'long' });
+  const year = now.getFullYear();
+  return `${day} ${month} ${year}`;
+}
+
+function getPreparerOrManagerInitial(engagement: AuditEngagement): string {
+  const candidate =
+    engagement.approvals.manager_approver_name ||
+    engagement.team_assignment.manager_name ||
+    engagement.approvals.submitted_by_name ||
+    engagement.team_assignment.lead_pic_name ||
+    'M';
+  const match = candidate.trim().match(/[A-Za-z]/);
+  return (match ? match[0] : 'M').toUpperCase();
+}
+
+export function buildProposedAuditFeeLetterData(
+  engagement: AuditEngagement,
+  now = new Date()
+): ProposedAuditFeeLetterData {
+  const fileNo = engagement.client_info.file_number?.trim() || engagement.engagement_id;
+  const fyeYear = extractFyeYear(engagement.client_info.fye_date) || String(now.getFullYear());
+  const initial = getPreparerOrManagerInitial(engagement);
+
+  const clientName = engagement.client_info.client_name?.trim() || 'Client Company Sdn. Bhd.';
+  const registrationNo = engagement.client_info.registration_no?.trim() || '—';
+  const companyAddressLines = getCompanyAddressLines(engagement.client_info)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const fyeLong = formatLongMalaysiaDate(engagement.client_info.fye_date);
+  const fyeUpper = fyeLong.toUpperCase();
+  const auditStartYear = engagement.client_info.audit_start_year?.trim() || fyeYear;
+
+  const rpg7Fallback = calculateRpg7Summary(
     engagement.financials.cy_revenue,
     engagement.financials.cy_assets,
     engagement.financials.cy_expenses,
     engagement.prior_fees.py_audit_fee
+  ).recommendedMinFee;
+  const cyAuditFee =
+    engagement.approvals.decided_cy_audit_fee ??
+    (engagement.prior_fees.py_audit_fee > 0
+      ? engagement.prior_fees.py_audit_fee
+      : rpg7Fallback);
+  const resolvedMbrs = resolveOptionalFeeDisplay(
+    engagement.approvals.decided_mbrs_fee,
+    engagement.approvals.decided_mbrs_status
   );
+  const includeMbrsClause = resolvedMbrs.isNumericConfirmed && resolvedMbrs.numericAmount > 0;
+  const mbrsFee = resolvedMbrs.numericAmount;
 
-  const decidedCy =
-    engagement.approvals.decided_cy_audit_fee ?? engagement.prior_fees.py_audit_fee;
-  const decidedMbrs = engagement.approvals.decided_mbrs_fee ?? 0;
-  const decidedNy = engagement.approvals.decided_ny_audit_fee;
-  const totalProposed = decidedCy + decidedMbrs;
+  const cyAuditFeeFormatted = formatRM(cyAuditFee);
+  const mbrsFeeFormatted = formatRM(mbrsFee);
 
-  const revYoY = calculateYoYPercent(
-    engagement.financials.cy_revenue,
-    engagement.financials.py_revenue
-  );
-  const assetsYoY = calculateYoYPercent(
-    engagement.financials.cy_assets,
-    engagement.financials.py_assets
-  );
-  const opexYoY = calculateYoYPercent(
-    engagement.financials.cy_expenses,
-    engagement.financials.py_expenses
-  );
+  return {
+    ourRef: `${fileNo} / ${fyeYear} / ${initial}`,
+    generationDate: formatCurrentGenerationDate(now),
+    clientName,
+    registrationNo,
+    companyAddressLines,
+    fyeLong,
+    fyeUpper,
+    auditStartYear,
+    cyAuditFeeFormatted,
+    mbrsFeeFormatted,
+    includeMbrsClause,
+    paragraph1:
+      'As your company’s Auditors, we wish to update you on the following information about the Malaysian Auditing Industry that affects you.',
+    paragraph2:
+      'All limited companies incorporated under the Malaysian Companies Act, 2016 have to have their financial statements audited and tabled at an Annual General Meeting for adoption by its shareholders annually. Company Auditors in Malaysia are licensed by the Malaysian Ministry of Finance and regulated by the Malaysian Institute of Accountants (MIA). Audit fees which are subject to review every year, are generally based on market rate, and estimated time costs occupied on the audit work by an Audit Firm.',
+    paragraph3Prefix:
+      'We have been handling the audit of your company’s financial statements since year ',
+    paragraph3Year: auditStartYear,
+    paragraph3Suffix:
+      '. In recent years, the Malaysian Institute of Accountants (MIA) has strengthened its regulatory oversight of audit firms through its Practice Review Programme and other compliance measures. Accordingly, audit firms are required to comply with the International Standards on Auditing (ISAs) and the International Standard on Quality Management (ISQM) 1, Quality Management for Firms that Perform Audits or Reviews of Financial Statements, or Other Assurance or Related Services Engagements, and ISQM 2, Engagement Quality Reviews.',
+    paragraph4Prefix: 'We are proposing an audit fee of ',
+    paragraph4AuditFee: cyAuditFeeFormatted,
+    paragraph4Mid: includeMbrsClause
+      ? ' and MBRS Conversion Fee for submission to SSM (Mandatory after 1 March 2025) of '
+      : '',
+    paragraph4MbrsFee: includeMbrsClause ? mbrsFeeFormatted : '',
+    paragraph4Mid2: ' for financial year ended ',
+    paragraph4Fye: fyeLong,
+    paragraph4Suffix: '.',
+    paragraph5:
+      'We seek your understanding and look forward to a long term and mutually satisfying working relationship with you.',
+    paragraph6: 'Thank you.',
+  };
+}
 
-  const letterDate = engagement.approvals.partner_approved_at
-    ? formatDateDisplay(engagement.approvals.partner_approved_at)
-    : formatDateDisplay(new Date().toISOString());
+/**
+ * Generates and downloads an editable Microsoft Word (.docx) Letter of Proposed Audit Fee
+ * matching the official Ing Wang & Co. template in uniform #1A1A1A dark text and today's generation date.
+ */
+export async function downloadProposedAuditFeeDocx(
+  engagement: AuditEngagement
+): Promise<string> {
+  const data = buildProposedAuditFeeLetterData(engagement, new Date());
 
-  const makeCell = (text: string, bold = false, alignRight = false, shaded = false) =>
-    new TableCell({
-      shading: shaded ? { fill: 'EFE8DD' } : undefined,
-      borders: {
-        top: { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' },
-        bottom: { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' },
-        left: { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' },
-        right: { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' },
-      },
-      children: [
-        new Paragraph({
-          alignment: alignRight ? AlignmentType.RIGHT : AlignmentType.LEFT,
-          spacing: { before: 80, after: 80 },
-          children: [
-            new TextRun({
-              text,
-              bold,
-              size: 20,
-              font: 'Calibri',
-              color: '303841',
-            }),
-          ],
-        }),
-      ],
+  const noBorders = {
+    top: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+    bottom: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+    left: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+    right: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+  };
+
+  const makeRun = (text: string, opts?: { bold?: boolean; size?: number; underline?: boolean }) =>
+    new TextRun({
+      text,
+      bold: opts?.bold ?? false,
+      underline: opts?.underline ? {} : undefined,
+      size: opts?.size ?? 21,
+      font: 'Calibri',
+      color: FEE_LETTER_COLOR_HEX,
     });
 
   const doc = new Document({
@@ -84,287 +184,173 @@ export async function downloadProposedAuditFeeDocx(
       {
         properties: {},
         children: [
+          // Official Letterhead
           new Paragraph({
-            heading: HeadingLevel.HEADING_1,
-            spacing: { after: 60 },
+            alignment: AlignmentType.CENTER,
+            spacing: { after: 40 },
             children: [
-              new TextRun({
-                text: 'MERIDIAN AUDIT PLT',
-                bold: true,
-                size: 30,
-                color: '303841',
-                font: 'Calibri',
-              }),
+              makeRun(
+                `${ING_WANG_LETTERHEAD.firmName}  |  ${ING_WANG_LETTERHEAD.firmNo}  |  ${ING_WANG_LETTERHEAD.qualification}`,
+                { bold: true, size: 22 }
+              ),
             ],
+          }),
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            spacing: { after: 30 },
+            children: [makeRun(ING_WANG_LETTERHEAD.addressLine, { size: 19 })],
+          }),
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            spacing: { after: 200 },
+            border: {
+              bottom: {
+                style: BorderStyle.SINGLE,
+                size: 6,
+                color: FEE_LETTER_COLOR_HEX,
+              },
+            },
+            children: [makeRun(ING_WANG_LETTERHEAD.contactLine, { size: 19 })],
+          }),
+
+          // Our Ref & Dynamic Generation Date
+          new Paragraph({
+            spacing: { before: 160, after: 80 },
+            children: [makeRun(`Our Ref : ${data.ourRef}`, { size: 21 })],
+          }),
+          new Paragraph({
+            spacing: { after: 200 },
+            children: [makeRun(`Date: ${data.generationDate}`, { size: 21 })],
+          }),
+
+          // Recipient Block (Client Name, Company No., Company Address)
+          new Paragraph({
+            spacing: { after: 30 },
+            children: [makeRun(data.clientName, { bold: true, size: 21 })],
+          }),
+          new Paragraph({
+            spacing: { after: data.companyAddressLines.length > 0 ? 30 : 220 },
+            children: [makeRun(`Company No.: ${data.registrationNo}`, { size: 21 })],
+          }),
+          ...data.companyAddressLines.map(
+            (addrLine, idx) =>
+              new Paragraph({
+                spacing: {
+                  after: idx === data.companyAddressLines.length - 1 ? 220 : 25,
+                },
+                children: [makeRun(addrLine, { size: 21 })],
+              })
+          ),
+
+          // Salutation & Bold Subject Title
+          new Paragraph({
+            spacing: { after: 180 },
+            children: [makeRun('Dear Sirs / Madam,', { size: 21 })],
+          }),
+          new Paragraph({
+            spacing: { after: 40 },
+            children: [makeRun(data.clientName, { bold: true, size: 21 })],
           }),
           new Paragraph({
             spacing: { after: 200 },
             children: [
-              new TextRun({
-                text: 'Chartered Accountants (AF 002194) · Audit, Accounts & Finance Practice',
-                size: 18,
-                color: '64748B',
-                font: 'Calibri',
-              }),
-            ],
-          }),
-          new Paragraph({
-            spacing: { after: 60 },
-            children: [
-              new TextRun({
-                text: `Date: ${letterDate}    |    Our Ref: ${engagement.engagement_id}/FEE-REV`,
-                size: 20,
-                font: 'Calibri',
-              }),
-            ],
-          }),
-          new Paragraph({
-            spacing: { before: 160, after: 40 },
-            children: [
-              new TextRun({
-                text: 'The Board of Directors',
+              makeRun(`AUDIT FOR THE YEAR ENDED ${data.fyeUpper}`, {
                 bold: true,
-                size: 22,
-                font: 'Calibri',
+                underline: true,
+                size: 21,
               }),
             ],
           }),
+
+          // Verbatim Body Paragraphs (All uniform #1A1A1A)
           new Paragraph({
-            spacing: { after: 40 },
-            children: [
-              new TextRun({
-                text: engagement.client_info.client_name || 'Client Company',
-                bold: true,
-                size: 22,
-                font: 'Calibri',
-              }),
-            ],
+            alignment: AlignmentType.JUSTIFIED,
+            spacing: { after: 160 },
+            children: [makeRun(data.paragraph1)],
           }),
           new Paragraph({
-            spacing: { after: 220 },
-            children: [
-              new TextRun({
-                text: `Registration No.: ${engagement.client_info.registration_no || '—'}`,
-                size: 20,
-                color: '475569',
-                font: 'Calibri',
-              }),
-            ],
+            alignment: AlignmentType.JUSTIFIED,
+            spacing: { after: 160 },
+            children: [makeRun(data.paragraph2)],
           }),
           new Paragraph({
-            spacing: { after: 140 },
-            children: [new TextRun({ text: 'Dear Directors,', size: 22, font: 'Calibri' })],
-          }),
-          new Paragraph({
-            spacing: { after: 180 },
-            children: [
-              new TextRun({
-                text: `LETTER OF PROPOSED AUDIT FEE FOR THE FINANCIAL YEAR ENDED ${formatDateDisplay(
-                  engagement.client_info.fye_date
-                ).toUpperCase()}`,
-                bold: true,
-                underline: {},
-                size: 22,
-                color: '303841',
-                font: 'Calibri',
-              }),
-            ],
-          }),
-          new Paragraph({
+            alignment: AlignmentType.JUSTIFIED,
             spacing: { after: 160 },
             children: [
-              new TextRun({
-                text: `We thank you for your continued confidence in our firm as statutory auditors of ${engagement.client_info.client_name}. Following our preliminary review of the Company's financial position and statutory audit scope, we summarize the key financial indicators below:`,
-                size: 21,
-                font: 'Calibri',
-              }),
-            ],
-          }),
-          new Table({
-            width: { size: 100, type: WidthType.PERCENTAGE },
-            rows: [
-              new TableRow({
-                children: [
-                  makeCell('Financial Metric', true, false, true),
-                  makeCell('Prior Year (RM)', true, true, true),
-                  makeCell('Current Year (RM)', true, true, true),
-                  makeCell('YoY Change', true, true, true),
-                ],
-              }),
-              new TableRow({
-                children: [
-                  makeCell('Total Gross Revenue'),
-                  makeCell(formatRM(engagement.financials.py_revenue), false, true),
-                  makeCell(formatRM(engagement.financials.cy_revenue), true, true),
-                  makeCell(formatPercent(revYoY), false, true),
-                ],
-              }),
-              new TableRow({
-                children: [
-                  makeCell('Total Assets (Excl. Intangibles)'),
-                  makeCell(formatRM(engagement.financials.py_assets), false, true),
-                  makeCell(formatRM(engagement.financials.cy_assets), true, true),
-                  makeCell(formatPercent(assetsYoY), false, true),
-                ],
-              }),
-              new TableRow({
-                children: [
-                  makeCell('Total Operating Expenses'),
-                  makeCell(formatRM(engagement.financials.py_expenses), false, true),
-                  makeCell(formatRM(engagement.financials.cy_expenses), true, true),
-                  makeCell(formatPercent(opexYoY), false, true),
-                ],
-              }),
+              makeRun(data.paragraph3Prefix),
+              makeRun(data.paragraph3Year, { bold: true }),
+              makeRun(data.paragraph3Suffix),
             ],
           }),
           new Paragraph({
-            spacing: { before: 200, after: 160 },
+            alignment: AlignmentType.JUSTIFIED,
+            spacing: { after: 160 },
             children: [
-              new TextRun({
-                text: `In accordance with the Malaysian Institute of Accountants (MIA) Recommended Practice Guide 7 (RPG 7, Revised), the guideline minimum audit fee benchmark applicable to the Company's ${rpg7.highestBenchmark.basis.toLowerCase()} is `,
-                size: 21,
-                font: 'Calibri',
-              }),
-              new TextRun({
-                text: `${formatRM(rpg7.highestBenchmark.recommendedFee)}${
-                  rpg7.highestBenchmark.isNegotiableFloor ? ' (minimum negotiable floor)' : ''
-                }.`,
-                bold: true,
-                size: 21,
-                font: 'Calibri',
-              }),
-            ],
-          }),
-          new Paragraph({
-            spacing: { after: 120 },
-            children: [
-              new TextRun({
-                text: 'Proposed Engagement Fee Schedule (Exclusive of SST & Out-of-Pocket Disbursements):',
-                bold: true,
-                size: 21,
-                font: 'Calibri',
-              }),
-            ],
-          }),
-          new Table({
-            width: { size: 100, type: WidthType.PERCENTAGE },
-            rows: [
-              new TableRow({
-                children: [
-                  makeCell('Fee Component', true, false, true),
-                  makeCell('Approved Amount (RM)', true, true, true),
-                ],
-              }),
-              new TableRow({
-                children: [
-                  makeCell('Prior Year Statutory Audit Fee (Reference)'),
-                  makeCell(
-                    engagement.prior_fees.newly_incorporated
-                      ? 'N/A (Newly Incorporated)'
-                      : formatRM(engagement.prior_fees.py_audit_fee),
-                    false,
-                    true
-                  ),
-                ],
-              }),
-              new TableRow({
-                children: [
-                  makeCell('Proposed Current Year Audit Fee', true),
-                  makeCell(formatRM(decidedCy), true, true),
-                ],
-              }),
-              new TableRow({
-                children: [
-                  makeCell('MBRS Conversion Fee', true),
-                  makeCell(formatRM(decidedMbrs), true, true),
-                ],
-              }),
-              new TableRow({
-                children: [
-                  makeCell('Total Current Year Statutory Fee (Audit + MBRS)', true, false, true),
-                  makeCell(formatRM(totalProposed), true, true, true),
-                ],
-              }),
-              ...(decidedNy
+              makeRun(data.paragraph4Prefix),
+              makeRun(data.paragraph4AuditFee, { bold: true }),
+              ...(data.includeMbrsClause
                 ? [
-                    new TableRow({
-                      children: [
-                        makeCell('Indicative Next Year Audit Fee'),
-                        makeCell(formatRM(decidedNy), false, true),
-                      ],
-                    }),
+                    makeRun(data.paragraph4Mid),
+                    makeRun(data.paragraph4MbrsFee, { bold: true }),
                   ]
                 : []),
-            ],
-          }),
-          ...(engagement.approvals.fee_variance_reason
-            ? [
-                new Paragraph({
-                  spacing: { before: 160, after: 120 },
-                  children: [
-                    new TextRun({
-                      text: `Partner Pricing Rationale: ${engagement.approvals.fee_variance_reason}`,
-                      italics: true,
-                      size: 20,
-                      color: '475569',
-                      font: 'Calibri',
-                    }),
-                  ],
-                }),
-              ]
-            : []),
-          new Paragraph({
-            spacing: { before: 180, after: 140 },
-            children: [
-              new TextRun({
-                text: `Internal Authorization Sign-Offs — Level 1 Approved by: ${
-                  engagement.approvals.manager_approver_name || 'Audit Manager'
-                } (${formatDateDisplay(
-                  engagement.approvals.manager_approved_at
-                )}) · Level 2 Approved by: ${
-                  engagement.approvals.partner_approver_name || 'Managing Partner'
-                } (${formatDateDisplay(engagement.approvals.partner_approved_at)}).`,
-                size: 18,
-                color: '475569',
-                font: 'Calibri',
-              }),
+              makeRun(data.paragraph4Mid2),
+              makeRun(data.paragraph4Fye, { bold: true }),
+              makeRun(data.paragraph4Suffix),
             ],
           }),
           new Paragraph({
-            spacing: { before: 160, after: 280 },
-            children: [
-              new TextRun({
-                text: 'Kindly indicate your agreement by signing and returning a copy of this letter prior to fieldwork commencement.',
-                size: 21,
-                font: 'Calibri',
-              }),
-            ],
+            alignment: AlignmentType.JUSTIFIED,
+            spacing: { after: 160 },
+            children: [makeRun(data.paragraph5)],
           }),
           new Paragraph({
-            spacing: { after: 60 },
-            children: [new TextRun({ text: 'Yours faithfully,', size: 21, font: 'Calibri' })],
+            spacing: { after: 260 },
+            children: [makeRun(data.paragraph6)],
           }),
-          new Paragraph({
-            spacing: { before: 240, after: 40 },
-            children: [
-              new TextRun({
-                text:
-                  engagement.approvals.partner_approver_name ||
-                  engagement.team_assignment.partner_name ||
-                  'Managing Audit Partner',
-                bold: true,
-                size: 22,
-                font: 'Calibri',
-              }),
-            ],
-          }),
-          new Paragraph({
-            children: [
-              new TextRun({
-                text: 'Managing Audit Partner · Meridian Audit PLT',
-                size: 19,
-                color: '64748B',
-                font: 'Calibri',
+
+          // Two-Column Footer Sign-Off
+          new Table({
+            width: { size: 100, type: WidthType.PERCENTAGE },
+            rows: [
+              new TableRow({
+                children: [
+                  new TableCell({
+                    width: { size: 55, type: WidthType.PERCENTAGE },
+                    borders: noBorders,
+                    children: [
+                      new Paragraph({
+                        spacing: { after: 720 },
+                        children: [makeRun('Yours faithfully,')],
+                      }),
+                      new Paragraph({
+                        spacing: { after: 40 },
+                        children: [makeRun('Ing Wang & Co.', { bold: true })],
+                      }),
+                    ],
+                  }),
+                  new TableCell({
+                    width: { size: 45, type: WidthType.PERCENTAGE },
+                    borders: noBorders,
+                    children: [
+                      new Paragraph({
+                        spacing: { after: 720 },
+                        children: [makeRun('Acknowledge receipt')],
+                      }),
+                      new Paragraph({
+                        spacing: { after: 40 },
+                        children: [makeRun('……………………………')],
+                      }),
+                      new Paragraph({
+                        spacing: { after: 30 },
+                        children: [makeRun('Director')],
+                      }),
+                      new Paragraph({
+                        children: [makeRun('(Please chop and sign)')],
+                      }),
+                    ],
+                  }),
+                ],
               }),
             ],
           }),
@@ -374,11 +360,12 @@ export async function downloadProposedAuditFeeDocx(
   });
 
   const blob = await Packer.toBlob(doc);
-  const safeClient = (engagement.client_info.client_name || 'Client')
+  const safeClient = data.clientName
     .replace(/[^a-zA-Z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '')
     .slice(0, 32);
-  const filename = `${engagement.engagement_id}_${safeClient}_Letter_of_Proposed_Audit_Fee.docx`;
+  const safeRef = getSafeReferenceFilenamePart(engagement);
+  const filename = `${safeRef}_${safeClient || 'Client'}_Letter_of_Proposed_Audit_Fee.docx`;
 
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -389,5 +376,147 @@ export async function downloadProposedAuditFeeDocx(
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
 
+  return filename;
+}
+
+/**
+ * Generates and downloads a print-ready A4 PDF copy of the exact same official
+ * Ing Wang & Co. Letter of Proposed Audit Fee in uniform #1A1A1A dark text and today's generation date.
+ */
+export function downloadProposedAuditFeePdf(engagement: AuditEngagement): string {
+  const data = buildProposedAuditFeeLetterData(engagement, new Date());
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const margin = 20;
+  const contentWidth = pageWidth - margin * 2;
+
+  // Enforce single uniform dark color (#1A1A1A) everywhere
+  doc.setTextColor(...FEE_LETTER_COLOR_RGB);
+  doc.setDrawColor(...FEE_LETTER_COLOR_RGB);
+
+  let y = 19;
+
+  // Official Letterhead
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10.5);
+  doc.text(
+    `${ING_WANG_LETTERHEAD.firmName}  |  ${ING_WANG_LETTERHEAD.firmNo}  |  ${ING_WANG_LETTERHEAD.qualification}`,
+    pageWidth / 2,
+    y,
+    { align: 'center' }
+  );
+  y += 5;
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.text(ING_WANG_LETTERHEAD.addressLine, pageWidth / 2, y, { align: 'center' });
+  y += 4.5;
+  doc.text(ING_WANG_LETTERHEAD.contactLine, pageWidth / 2, y, { align: 'center' });
+  y += 3.5;
+
+  doc.setLineWidth(0.35);
+  doc.line(margin, y, pageWidth - margin, y);
+  y += 9;
+
+  // Our Ref & Dynamic Generation Date
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(10);
+  doc.text(`Our Ref : ${data.ourRef}`, margin, y);
+  y += 6.5;
+  doc.text(`Date: ${data.generationDate}`, margin, y);
+  y += 9;
+
+  // Recipient (Client Name, Company No., Multi-line Company Address)
+  doc.setFont('helvetica', 'bold');
+  doc.text(data.clientName, margin, y);
+  y += 5;
+  doc.setFont('helvetica', 'normal');
+  doc.text(`Company No.: ${data.registrationNo}`, margin, y);
+  if (data.companyAddressLines.length > 0) {
+    y += 5;
+    data.companyAddressLines.forEach((addrLine) => {
+      const wrapped = doc.splitTextToSize(addrLine, contentWidth);
+      doc.text(wrapped, margin, y);
+      y += wrapped.length * 4.8;
+    });
+    y += 4;
+  } else {
+    y += 9;
+  }
+
+  // Salutation
+  doc.text('Dear Sirs / Madam,', margin, y);
+  y += 7.5;
+
+  // Subject
+  doc.setFont('helvetica', 'bold');
+  doc.text(data.clientName, margin, y);
+  y += 5.2;
+  const subjectText = `AUDIT FOR THE YEAR ENDED ${data.fyeUpper}`;
+  doc.text(subjectText, margin, y);
+  const subjectWidth = doc.getTextWidth(subjectText);
+  doc.setLineWidth(0.25);
+  doc.line(margin, y + 1, margin + Math.min(subjectWidth, contentWidth), y + 1);
+  y += 8.5;
+
+  // Body Paragraphs (uniform #1A1A1A)
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(10);
+
+  const writeParagraph = (text: string, spaceAfter = 4.5) => {
+    const lines = doc.splitTextToSize(text, contentWidth);
+    if (y + lines.length * 4.8 > pageHeight - 25) {
+      doc.addPage();
+      doc.setTextColor(...FEE_LETTER_COLOR_RGB);
+      y = 20;
+    }
+    doc.text(lines, margin, y);
+    y += lines.length * 4.8 + spaceAfter;
+  };
+
+  writeParagraph(data.paragraph1);
+  writeParagraph(data.paragraph2);
+  writeParagraph(`${data.paragraph3Prefix}${data.paragraph3Year}${data.paragraph3Suffix}`);
+  writeParagraph(
+    `${data.paragraph4Prefix}${data.paragraph4AuditFee}${
+      data.includeMbrsClause ? `${data.paragraph4Mid}${data.paragraph4MbrsFee}` : ''
+    }${data.paragraph4Mid2}${data.paragraph4Fye}${data.paragraph4Suffix}`
+  );
+  writeParagraph(data.paragraph5);
+  writeParagraph(data.paragraph6, 8);
+
+  // Two-Column Footer Sign-Off
+  if (y + 42 > pageHeight - 16) {
+    doc.addPage();
+    doc.setTextColor(...FEE_LETTER_COLOR_RGB);
+    y = 22;
+  }
+
+  const rightColX = margin + contentWidth * 0.58;
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(10);
+  doc.text('Yours faithfully,', margin, y);
+  doc.text('Acknowledge receipt', rightColX, y);
+
+  y += 22;
+  doc.setFont('helvetica', 'bold');
+  doc.text('Ing Wang & Co.', margin, y);
+
+  doc.setFont('helvetica', 'normal');
+  doc.text('……………………………', rightColX, y);
+  y += 5;
+  doc.text('Director', rightColX, y);
+  y += 4.8;
+  doc.text('(Please chop and sign)', rightColX, y);
+
+  const safeClient = data.clientName
+    .replace(/[^a-zA-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 32);
+  const safeRef = getSafeReferenceFilenamePart(engagement);
+  const filename = `${safeRef}_${safeClient || 'Client'}_Letter_of_Proposed_Audit_Fee.pdf`;
+  doc.save(filename);
   return filename;
 }

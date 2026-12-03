@@ -3,6 +3,8 @@ import { AlertTriangle, CheckCircle2, Lock, Sparkles } from 'lucide-react';
 import type { ActingCapacity, AuditEngagement, AuditSection, SectionCategory } from '../types/audit';
 import {
   ACTING_CAPACITY_RATES,
+  calculateHourBudgetBreakdown,
+  computeActiveFeePoolBreakdown,
   formatRM,
   getChargeRateForCapacity,
 } from '../utils/rpg7';
@@ -31,9 +33,12 @@ export const SectionHoursPlanner: React.FC<SectionHoursPlannerProps> = ({
 
   const tb = engagement.time_budget;
   const sections = tb.sections || [];
-  const totalAllowableC = tb.total_allowable_hours;
-  const reserve10 = tb.clear_review_reserve_hours;
-  const plannableCap90 = tb.allowed_hours_cap;
+  const poolBreakdown = computeActiveFeePoolBreakdown(engagement);
+  const activeFeePool = poolBreakdown.activeFeePool;
+  const liveHours = calculateHourBudgetBreakdown(activeFeePool, tb.charge_out_rate);
+  const totalAllowableC = liveHours.totalAllowableHours;
+  const reserve10 = liveHours.clearReviewReserveHours;
+  const plannableCap90 = liveHours.plannableSectionCapHours;
 
   const totalPlanned =
     Math.round(sections.reduce((acc, s) => acc + s.planned_hours, 0) * 10) / 10;
@@ -103,14 +108,19 @@ export const SectionHoursPlanner: React.FC<SectionHoursPlannerProps> = ({
     <div className="space-y-4">
       {/* Formula & 90% / 10% Reserve Breakdown */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 rounded-md border border-[#EFE8DD] bg-[#EFE8DD]/40 p-3.5 text-xs">
-        <div>
+        <div title={poolBreakdown.detailTooltip}>
           <p className="text-[11px] font-semibold uppercase tracking-wide text-[#303841]/60">
             Active Fee Pool · 70%
           </p>
           <p className="mt-0.5 font-mono font-bold text-[#303841] tabular-nums">
-            {formatRM(tb.active_engagement_fee)} → {formatRM(Math.round(tb.active_engagement_fee * 0.7))}
+            {formatRM(activeFeePool)} → {formatRM(Math.round(activeFeePool * 0.7))}
           </p>
-          <p className="text-[10px] text-[#303841]/60">÷ RM {tb.charge_out_rate}/hr Executor Rate</p>
+          <p className="mt-0.5 text-[10px] font-medium text-[#303841]/80 tabular-nums">
+            {poolBreakdown.breakdownText}
+          </p>
+          <p className="text-[10px] text-[#303841]/60">
+            ÷ RM {tb.charge_out_rate}/hr Executor Rate · {poolBreakdown.serviceSourceLabel}
+          </p>
         </div>
 
         <div>
@@ -135,17 +145,17 @@ export const SectionHoursPlanner: React.FC<SectionHoursPlannerProps> = ({
         </div>
 
         <div>
-          <p className="text-[11px] font-semibold uppercase tracking-wide text-[#303841]/60">
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">
             Plannable Section Cap (90%)
           </p>
           <p
             className={`mt-0.5 font-mono text-sm font-bold tabular-nums ${
-              isOverCap ? 'text-[#FF5722]' : 'text-[#303841]'
+              isOverCap ? 'text-[#B91C1C]' : 'text-[#1E293B]'
             }`}
           >
             {totalPlanned.toFixed(1)} / {plannableCap90.toFixed(1)} hrs
           </p>
-          <p className="text-[10px] font-mono text-[#303841]/70 tabular-nums">
+          <p className="text-[10px] font-mono text-[#64748B] tabular-nums">
             Cost Est: {formatRM(totalWeightedCost)}
           </p>
         </div>
@@ -156,12 +166,12 @@ export const SectionHoursPlanner: React.FC<SectionHoursPlannerProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2">
             {isOverCap ? (
-              <span className="inline-flex items-center gap-1 font-semibold text-[#FF5722]">
+              <span className="inline-flex items-center gap-1 rounded border border-[#FECACA] bg-[#FEF2F2] px-2 py-0.5 font-semibold text-[#B91C1C]">
                 <AlertTriangle className="h-3.5 w-3.5" />
                 Exceeds 90% Plannable Cap by {Math.abs(remainingCap).toFixed(1)} hrs (Submit Blocked)
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1 font-semibold text-[#76ABAE]">
+              <span className="inline-flex items-center gap-1 rounded border border-[#BBF7D0] bg-[#F0FDF4] px-2 py-0.5 font-semibold text-[#15803D]">
                 <CheckCircle2 className="h-3.5 w-3.5" />
                 Within 90% Budget Cap · {remainingCap.toFixed(1)} hrs unallocated
               </span>
@@ -171,7 +181,7 @@ export const SectionHoursPlanner: React.FC<SectionHoursPlannerProps> = ({
             <button
               type="button"
               onClick={handleAutoScaleToCap}
-              className="inline-flex items-center gap-1 rounded border border-[#303841]/25 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#303841] hover:bg-[#EFE8DD]/50 whitespace-nowrap"
+              className="inline-flex items-center gap-1 rounded border border-[#E2DDD5] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#303841] hover:bg-[#F8F6F2] whitespace-nowrap"
             >
               <Sparkles className="h-3 w-3 text-[#76ABAE]" />
               {totalPlanned > 0 ? 'Auto-Scale to Fit 90% Cap' : 'Auto-Allocate Sections'}
@@ -182,7 +192,7 @@ export const SectionHoursPlanner: React.FC<SectionHoursPlannerProps> = ({
         <div className="h-2.5 w-full overflow-hidden rounded-full bg-[#EFE8DD]">
           <div
             className={`h-full transition-all duration-200 ${
-              isOverCap ? 'bg-[#FF5722]' : 'bg-[#76ABAE]'
+              isOverCap ? 'bg-[#B91C1C]' : 'bg-[#15803D]'
             }`}
             style={{ width: `${Math.min(100, isOverCap ? 100 : progressPct)}%` }}
           />

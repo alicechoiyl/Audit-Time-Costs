@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ArrowUpRight, CheckCheck, FileSignature, Mail, X } from 'lucide-react';
 import type { EngagementNotification, StaffMember } from '../types/audit';
+import { getDepartmentFirmEntity } from '../utils/rpg7';
 
 interface NotificationDrawerProps {
   isOpen: boolean;
@@ -64,7 +65,7 @@ export const NotificationDrawer: React.FC<NotificationDrawerProps> = ({
       case 'APPROVED_BY_LEVEL_2':
         return 'Level 2 Approved (Finalized)';
       case 'AUDIT_ADMIN_HANDOVER':
-        return 'Audit Admin Handover';
+        return 'Fee Letter Unlocked';
       case 'EXTENSION_UPDATED':
         return 'Deadline Extension Logged';
       case 'SECURITY_2FA_CODE':
@@ -179,6 +180,12 @@ export const NotificationDrawer: React.FC<NotificationDrawerProps> = ({
                       {formatTimestamp(item.timestamp)}
                     </span>
                   </div>
+
+                  {item.department && (
+                    <p className="mt-1 text-[10px] font-bold uppercase tracking-wide text-[#76ABAE]">
+                      {getDepartmentFirmEntity(item.department).displayWithReg}
+                    </p>
+                  )}
 
                   <p className="mt-1.5 text-sm font-semibold text-[#303841]">{item.title}</p>
                   <p className="mt-1 text-xs leading-relaxed text-[#303841]/75">{item.message}</p>

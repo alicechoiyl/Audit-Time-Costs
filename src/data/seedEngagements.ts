@@ -4,7 +4,11 @@ import type {
   TimeCostEntry,
 } from '../types/audit';
 import { createAccountsFinanceSections, createEmpty26Sections } from './roster';
-import { calculateHourBudgetBreakdown, computeAutoMilestones } from '../utils/rpg7';
+import {
+  calculateHourBudgetBreakdown,
+  computeActiveEngagementFee,
+  computeAutoMilestones,
+} from '../utils/rpg7';
 
 export function createSeedEngagements(): AuditEngagement[] {
   // 1. Audit Engagement in PENDING_LEVEL_1 (ready for Manager L1 review + Independence E-Sign)
@@ -29,10 +33,9 @@ export function createSeedEngagements(): AuditEngagement[] {
     const role = s.section_code === 'P03' ? ('REVIEWER' as const) : ('EXECUTOR_L1' as const);
     return { ...s, planned_hours: hoursMap[s.section_code] || 0, assigned_role: role };
   });
-  const budget1 = calculateHourBudgetBreakdown(14_500, 50); // 203.0 C -> 20.3 Reserve -> 182.7 Cap
   const mile1 = computeAutoMilestones('2026-12-04');
 
-  // 2. Audit Engagement in APPROVED_COMPLETED (unlocked for Audit Admin .docx handover)
+  // 2. Audit Engagement in APPROVED_COMPLETED (unlocked for Engagement Team fee letter downloads)
   const sections2 = createEmpty26Sections().map((s) => {
     const hoursMap: Record<string, number> = {
       P01: 5,
@@ -53,7 +56,6 @@ export function createSeedEngagements(): AuditEngagement[] {
       assigned_role: s.section_code === 'P03' ? ('REVIEWER' as const) : ('EXECUTOR_L2' as const),
     };
   });
-  const budget2 = calculateHourBudgetBreakdown(22_000, 65);
   const mile2 = computeAutoMilestones('2026-11-27');
 
   // 3. Accounts Engagement in PENDING_LEVEL_2 (bypassed L1 Manager!)
@@ -62,7 +64,6 @@ export function createSeedEngagements(): AuditEngagement[] {
     planned_hours: [12, 8, 10, 4][idx] || 0,
     assigned_role: idx >= 2 ? ('EXECUTOR_L2' as const) : ('EXECUTOR_L1' as const),
   }));
-  const budget3 = calculateHourBudgetBreakdown(9_600, 50);
 
   // 4. Finance Engagement in DRAFT (Quotation section hidden for Finance!)
   const sections4 = createAccountsFinanceSections('FINANCE').map((s, idx) => ({
@@ -70,9 +71,8 @@ export function createSeedEngagements(): AuditEngagement[] {
     planned_hours: [10, 12, 8][idx] || 0,
     assigned_role: idx === 2 ? ('EXECUTOR_L3' as const) : ('EXECUTOR_L2' as const),
   }));
-  const budget4 = calculateHourBudgetBreakdown(18_000, 65);
 
-  return [
+  const rawSeeds: AuditEngagement[] = [
     {
       engagement_id: 'ENG-2026-001',
       department: 'AUDIT',
@@ -81,10 +81,19 @@ export function createSeedEngagements(): AuditEngagement[] {
       updated_at: '2026-11-20T14:30:00.000Z',
       created_by_id: 'staff-exec-1',
       client_info: {
+        file_number: 'AUD-1042',
+        audit_start_year: '2021',
         client_name: 'WW GLOBAL SUCCESS SDN. BHD.',
         registration_no: '201801024819 (1286840-K)',
+        company_address: 'No. 18, Jalan Kempas Utama 2/4,\nTaman Kempas Utama,\n81200 Johor Bahru, Johor.',
+        company_address_line1: 'No. 18, Jalan Kempas Utama 2/4,',
+        company_address_line2: 'Taman Kempas Utama,',
+        company_address_line3: '81200 Johor Bahru, Johor.',
+        company_address_line4: '',
         fye_date: '2026-06-30',
         industry: 'Manufacturing & trading',
+        target_fee_category: 'AUDIT_FEE',
+        target_fee_categories: ['AUDIT_FEE', 'MBRS_CONVERSION_FEE', 'TAX_FEE'],
       },
       team_assignment: {
         pic_ids: ['staff-exec-1', 'staff-exec-2'],
@@ -112,15 +121,16 @@ export function createSeedEngagements(): AuditEngagement[] {
         tax_handled_by_firm: true,
         tax_agent_external: false,
         py_tax_fee: 3_000,
+        compilation_na: true,
+        py_compilation_fee: 0,
       },
       quotation: {
         quotation_issued: true,
         quotation_type: 'GENERAL_RANGE',
-        quotation_ref: 'QTN/2026/0142',
-        quotation_date: '2026-08-15',
         tax_included: false,
         fixed_audit_fee: 0,
         fixed_tax_fee: 0,
+        fixed_compilation_fee: 0,
         range_audit_min: 12_500,
         range_audit_max: 16_500,
         range_tax_min: 0,
@@ -134,23 +144,26 @@ export function createSeedEngagements(): AuditEngagement[] {
       time_budget: {
         executor_tier: 'L1',
         charge_out_rate: 50,
-        active_engagement_fee: 14_500,
-        total_allowable_hours: budget1.totalAllowableHours,
-        clear_review_reserve_hours: budget1.clearReviewReserveHours,
-        allowed_hours_cap: budget1.plannableSectionCapHours,
+        active_engagement_fee: 0,
+        total_allowable_hours: 0,
+        clear_review_reserve_hours: 0,
+        allowed_hours_cap: 0,
         total_planned_hours: sections1.reduce((acc, s) => acc + s.planned_hours, 0),
         sections: sections1,
       },
       independence: {
         generated_at: '2026-11-20T14:30:00.000Z',
+        declaration_date: '2026-11-20',
         declarations: [
           {
             user_id: 'staff-exec-1',
             user_name: 'Alice Tan',
             user_email: 'alice.tan@meridian-firm.my',
             team_role: 'JOB_PIC',
+            position_title: 'Audit Executive',
             status: 'CONFIRMED',
             confirmed_at: '2026-11-20T14:35:00.000Z',
+            declaration_date: '2026-11-20',
             signature_hash: 'IND-ALICE-88F2A1',
           },
           {
@@ -158,6 +171,7 @@ export function createSeedEngagements(): AuditEngagement[] {
             user_name: 'Daniel Lim',
             user_email: 'daniel.lim@meridian-firm.my',
             team_role: 'JOB_PIC',
+            position_title: 'Audit Senior',
             status: 'PENDING',
           },
           {
@@ -165,6 +179,7 @@ export function createSeedEngagements(): AuditEngagement[] {
             user_name: 'Kenneth Wong',
             user_email: 'kenneth.wong@meridian-firm.my',
             team_role: 'FIRST_REVIEWER',
+            position_title: 'Audit Supervisor',
             status: 'PENDING',
           },
           {
@@ -172,6 +187,15 @@ export function createSeedEngagements(): AuditEngagement[] {
             user_name: 'Priya Nair',
             user_email: 'priya.nair@meridian-firm.my',
             team_role: 'SECOND_REVIEWER',
+            position_title: 'Audit Manager',
+            status: 'PENDING',
+          },
+          {
+            user_id: 'staff-partner-1',
+            user_name: 'Dato’ Raymond Chong',
+            user_email: 'raymond.chong@meridian-firm.my',
+            team_role: 'PARTNER',
+            position_title: 'Audit Partner',
             status: 'PENDING',
           },
         ],
@@ -200,7 +224,7 @@ export function createSeedEngagements(): AuditEngagement[] {
         partner_approved_at: '',
         decided_cy_audit_fee: null,
         decided_mbrs_fee: null,
-        decided_ny_audit_fee: null,
+        decided_tax_fee: null,
         fee_variance_reason: '',
         last_return_note: '',
         last_returned_by: '',
@@ -218,10 +242,19 @@ export function createSeedEngagements(): AuditEngagement[] {
       updated_at: '2026-11-18T17:10:00.000Z',
       created_by_id: 'staff-exec-2',
       client_info: {
+        file_number: 'AUD-1088',
+        audit_start_year: '2019',
         client_name: 'APEX PRECISION LOGISTICS SDN. BHD.',
         registration_no: '201501009311 (1134643-W)',
+        company_address: 'PLO 42, Jalan Teknologi 5,\nKawasan Perindustrian Senai,\n81400 Senai, Johor.',
+        company_address_line1: 'PLO 42, Jalan Teknologi 5,',
+        company_address_line2: 'Kawasan Perindustrian Senai,',
+        company_address_line3: '81400 Senai, Johor.',
+        company_address_line4: '',
         fye_date: '2026-05-31',
         industry: 'Logistics, Freight & Warehousing',
+        target_fee_category: 'AUDIT_FEE',
+        target_fee_categories: ['AUDIT_FEE', 'MBRS_CONVERSION_FEE', 'TAX_FEE'],
       },
       team_assignment: {
         pic_ids: ['staff-exec-2'],
@@ -249,15 +282,16 @@ export function createSeedEngagements(): AuditEngagement[] {
         tax_handled_by_firm: false,
         tax_agent_external: true,
         py_tax_fee: 0,
+        compilation_na: true,
+        py_compilation_fee: 0,
       },
       quotation: {
         quotation_issued: true,
         quotation_type: 'FIXED',
-        quotation_ref: 'QTN/2026/0089',
-        quotation_date: '2026-07-10',
         tax_included: false,
         fixed_audit_fee: 18_500,
         fixed_tax_fee: 0,
+        fixed_compilation_fee: 0,
         range_audit_min: 0,
         range_audit_max: 0,
         range_tax_min: 0,
@@ -271,23 +305,26 @@ export function createSeedEngagements(): AuditEngagement[] {
       time_budget: {
         executor_tier: 'L2',
         charge_out_rate: 65,
-        active_engagement_fee: 22_000,
-        total_allowable_hours: budget2.totalAllowableHours,
-        clear_review_reserve_hours: budget2.clearReviewReserveHours,
-        allowed_hours_cap: budget2.plannableSectionCapHours,
+        active_engagement_fee: 0,
+        total_allowable_hours: 0,
+        clear_review_reserve_hours: 0,
+        allowed_hours_cap: 0,
         total_planned_hours: sections2.reduce((acc, s) => acc + s.planned_hours, 0),
         sections: sections2,
       },
       independence: {
         generated_at: '2026-11-12T10:00:00.000Z',
+        declaration_date: '2026-11-12',
         declarations: [
           {
             user_id: 'staff-exec-2',
             user_name: 'Daniel Lim',
             user_email: 'daniel.lim@meridian-firm.my',
             team_role: 'JOB_PIC',
+            position_title: 'Audit Senior',
             status: 'CONFIRMED',
             confirmed_at: '2026-11-12T10:15:00.000Z',
+            declaration_date: '2026-11-12',
             signature_hash: 'IND-DAN-91C3B0',
           },
           {
@@ -295,8 +332,10 @@ export function createSeedEngagements(): AuditEngagement[] {
             user_name: 'Kenneth Wong',
             user_email: 'kenneth.wong@meridian-firm.my',
             team_role: 'FIRST_REVIEWER',
+            position_title: 'Audit Supervisor',
             status: 'CONFIRMED',
             confirmed_at: '2026-11-12T11:20:00.000Z',
+            declaration_date: '2026-11-12',
             signature_hash: 'IND-KEN-44E8D2',
           },
           {
@@ -304,9 +343,22 @@ export function createSeedEngagements(): AuditEngagement[] {
             user_name: 'Priya Nair',
             user_email: 'priya.nair@meridian-firm.my',
             team_role: 'SECOND_REVIEWER',
+            position_title: 'Audit Manager',
             status: 'CONFIRMED',
             confirmed_at: '2026-11-12T13:05:00.000Z',
+            declaration_date: '2026-11-12',
             signature_hash: 'IND-PRI-77A9F4',
+          },
+          {
+            user_id: 'staff-partner-1',
+            user_name: 'Dato’ Raymond Chong',
+            user_email: 'raymond.chong@meridian-firm.my',
+            team_role: 'PARTNER',
+            position_title: 'Audit Partner',
+            status: 'CONFIRMED',
+            confirmed_at: '2026-11-12T15:40:00.000Z',
+            declaration_date: '2026-11-12',
+            signature_hash: 'IND-RAY-32F1C8',
           },
         ],
       },
@@ -334,7 +386,9 @@ export function createSeedEngagements(): AuditEngagement[] {
         partner_approved_at: '2026-11-18T17:10:00.000Z',
         decided_cy_audit_fee: 22_000,
         decided_mbrs_fee: 1_800,
-        decided_ny_audit_fee: 24_000,
+        decided_mbrs_status: 'CONFIRMED',
+        decided_tax_fee: null,
+        decided_tax_status: 'N_A',
         fee_variance_reason: 'Revenue surpassed RM 10M threshold (+27.4% YoY), triggering MIA RPG 7 RM 20,000 statutory minimum.',
         last_return_note: '',
         last_returned_by: '',
@@ -356,6 +410,8 @@ export function createSeedEngagements(): AuditEngagement[] {
         registration_no: '202501001822 (1609211-T)',
         fye_date: '2026-08-31',
         industry: 'Wholesale & General Trading',
+        target_fee_category: 'COMPILATION_FEE',
+        target_fee_categories: ['COMPILATION_FEE', 'MBRS_CONVERSION_FEE', 'MITRS_SUBMISSION_FEE'],
       },
       team_assignment: {
         pic_ids: ['staff-exec-1'],
@@ -383,15 +439,16 @@ export function createSeedEngagements(): AuditEngagement[] {
         tax_handled_by_firm: false,
         tax_agent_external: true,
         py_tax_fee: 0,
+        compilation_na: true,
+        py_compilation_fee: 0,
       },
       quotation: {
         quotation_issued: true,
         quotation_type: 'FIXED',
-        quotation_ref: 'QTN/ACC/2026/034',
-        quotation_date: '2026-09-02',
         tax_included: true,
-        fixed_audit_fee: 9_600,
+        fixed_audit_fee: 0,
         fixed_tax_fee: 1_800,
+        fixed_compilation_fee: 9_600,
         range_audit_min: 0,
         range_audit_max: 0,
         range_tax_min: 0,
@@ -412,10 +469,10 @@ export function createSeedEngagements(): AuditEngagement[] {
       time_budget: {
         executor_tier: 'L1',
         charge_out_rate: 50,
-        active_engagement_fee: 11_400,
-        total_allowable_hours: budget3.totalAllowableHours,
-        clear_review_reserve_hours: budget3.clearReviewReserveHours,
-        allowed_hours_cap: budget3.plannableSectionCapHours,
+        active_engagement_fee: 0,
+        total_allowable_hours: 0,
+        clear_review_reserve_hours: 0,
+        allowed_hours_cap: 0,
         total_planned_hours: sections3.reduce((acc, s) => acc + s.planned_hours, 0),
         sections: sections3,
       },
@@ -445,7 +502,7 @@ export function createSeedEngagements(): AuditEngagement[] {
         partner_approved_at: '',
         decided_cy_audit_fee: null,
         decided_mbrs_fee: null,
-        decided_ny_audit_fee: null,
+        decided_tax_fee: null,
         fee_variance_reason: '',
         last_return_note: '',
         last_returned_by: '',
@@ -467,6 +524,8 @@ export function createSeedEngagements(): AuditEngagement[] {
         registration_no: '201201033201 (1017691-M)',
         fye_date: '2026-09-30',
         industry: 'Healthcare & Medical Devices',
+        target_fee_category: 'AUDIT_FEE',
+        target_fee_categories: ['AUDIT_FEE', 'TAX_FEE', 'MITRS_SUBMISSION_FEE'],
       },
       team_assignment: {
         pic_ids: ['staff-exec-3', 'staff-exec-2'],
@@ -494,15 +553,16 @@ export function createSeedEngagements(): AuditEngagement[] {
         tax_handled_by_firm: false,
         tax_agent_external: true,
         py_tax_fee: 0,
+        compilation_na: true,
+        py_compilation_fee: 0,
       },
       quotation: {
         quotation_issued: false,
         quotation_type: 'NONE',
-        quotation_ref: '',
-        quotation_date: '',
         tax_included: false,
         fixed_audit_fee: 0,
         fixed_tax_fee: 0,
+        fixed_compilation_fee: 0,
         range_audit_min: 0,
         range_audit_max: 0,
         range_tax_min: 0,
@@ -523,10 +583,10 @@ export function createSeedEngagements(): AuditEngagement[] {
       time_budget: {
         executor_tier: 'L3',
         charge_out_rate: 80,
-        active_engagement_fee: 18_000,
-        total_allowable_hours: budget4.totalAllowableHours,
-        clear_review_reserve_hours: budget4.clearReviewReserveHours,
-        allowed_hours_cap: budget4.plannableSectionCapHours,
+        active_engagement_fee: 0,
+        total_allowable_hours: 0,
+        clear_review_reserve_hours: 0,
+        allowed_hours_cap: 0,
         total_planned_hours: sections4.reduce((acc, s) => acc + s.planned_hours, 0),
         sections: sections4,
       },
@@ -556,7 +616,7 @@ export function createSeedEngagements(): AuditEngagement[] {
         partner_approved_at: '',
         decided_cy_audit_fee: null,
         decided_mbrs_fee: null,
-        decided_ny_audit_fee: null,
+        decided_tax_fee: null,
         fee_variance_reason: '',
         last_return_note: '',
         last_returned_by: '',
@@ -567,6 +627,21 @@ export function createSeedEngagements(): AuditEngagement[] {
       documents: [],
     },
   ];
+
+  return rawSeeds.map((seed) => {
+    const activeFee = computeActiveEngagementFee(seed);
+    const breakdown = calculateHourBudgetBreakdown(activeFee, seed.time_budget.charge_out_rate);
+    return {
+      ...seed,
+      time_budget: {
+        ...seed.time_budget,
+        active_engagement_fee: activeFee,
+        total_allowable_hours: breakdown.totalAllowableHours,
+        clear_review_reserve_hours: breakdown.clearReviewReserveHours,
+        allowed_hours_cap: breakdown.plannableSectionCapHours,
+      },
+    };
+  });
 }
 
 export function createSeedTimeEntries(): TimeCostEntry[] {
@@ -668,25 +743,50 @@ export function createSeedNotifications(): EngagementNotification[] {
       department: 'AUDIT',
       timestamp: '2026-11-20T14:30:05.000Z',
       trigger_event: 'INDEPENDENCE_REQUEST',
-      recipient_ids: ['staff-exec-2', 'staff-rev-1', 'staff-mgr-1'],
-      recipient_emails: [
-        'daniel.lim@meridian-firm.my',
-        'kenneth.wong@meridian-firm.my',
-        'priya.nair@meridian-firm.my',
-      ],
-      recipient_labels: ['Daniel Lim (Job PIC)', 'Kenneth Wong (1st Reviewer)', 'Priya Nair (2nd Reviewer)'],
-      title: 'Action Required: Letter of Independence Declaration E-Signature',
+      recipient_ids: ['staff-rev-1'],
+      recipient_emails: ['kenneth.wong@meridian-firm.my'],
+      recipient_labels: ['Kenneth Wong (Audit Supervisor)'],
+      title: '[Ing Wang & Co. (Firm No. AF-1499)] Action Required: Letter of Independence E-Signature',
       message:
-        'WW GLOBAL SUCCESS SDN. BHD. (FYE 30 Jun 2026) was submitted. Please click the confirmation link below to review and e-sign the Independence Declaration.',
+        'WW GLOBAL SUCCESS SDN. BHD. (FYE 30 June 2026) was submitted. Please click the Confirm & E-Sign link below to confirm your Ing Wang & Co. (Firm No. AF-1499) Independence Declaration.',
       details: [
+        { label: 'Entity', value: 'Ing Wang & Co. (Firm No. AF-1499)' },
         { label: 'Client', value: 'WW GLOBAL SUCCESS SDN. BHD.' },
-        { label: 'Status', value: '1 / 4 Confirmed' },
+        { label: 'Declaration Date', value: '20 November 2026' },
+        { label: 'Progress', value: '1 / 5 Team Members Signed' },
       ],
       confirmation_link: {
         engagement_id: 'ENG-2026-001',
         recipient_user_id: 'staff-rev-1',
         recipient_name: 'Kenneth Wong',
-        label: 'Open Independence Declaration & E-Sign',
+        label: 'Confirm & E-Sign Independence Declaration',
+      },
+      read_by: [],
+    },
+    {
+      id: 'notif-seed-ind-partner',
+      engagement_id: 'ENG-2026-001',
+      client_name: 'WW GLOBAL SUCCESS SDN. BHD.',
+      department: 'AUDIT',
+      timestamp: '2026-11-20T14:30:06.000Z',
+      trigger_event: 'INDEPENDENCE_REQUEST',
+      recipient_ids: ['staff-partner-1'],
+      recipient_emails: ['raymond.chong@meridian-firm.my'],
+      recipient_labels: ['Dato’ Raymond Chong (Audit Partner)'],
+      title: '[Ing Wang & Co. (Firm No. AF-1499)] Action Required: Letter of Independence E-Signature',
+      message:
+        'WW GLOBAL SUCCESS SDN. BHD. (FYE 30 June 2026) was submitted. Please click the Confirm & E-Sign link below to record your Ing Wang & Co. (Firm No. AF-1499) Audit Partner independence confirmation.',
+      details: [
+        { label: 'Entity', value: 'Ing Wang & Co. (Firm No. AF-1499)' },
+        { label: 'Client', value: 'WW GLOBAL SUCCESS SDN. BHD.' },
+        { label: 'Declaration Date', value: '20 November 2026' },
+        { label: 'Position', value: 'Audit Partner' },
+      ],
+      confirmation_link: {
+        engagement_id: 'ENG-2026-001',
+        recipient_user_id: 'staff-partner-1',
+        recipient_name: 'Dato’ Raymond Chong',
+        label: 'Confirm & E-Sign Independence Declaration',
       },
       read_by: [],
     },
@@ -699,10 +799,11 @@ export function createSeedNotifications(): EngagementNotification[] {
       trigger_event: 'SUBMITTED_TO_LEVEL_1',
       recipient_ids: ['staff-mgr-1'],
       recipient_labels: ['Priya Nair (Manager L1)'],
-      title: 'Pending Level 1 Approval — WW GLOBAL SUCCESS SDN. BHD.',
+      title: '[Ing Wang & Co. (Firm No. AF-1499)] Pending Level 1 Approval — WW GLOBAL SUCCESS SDN. BHD.',
       message:
-        'Alice Tan (Executor L1 — RM50/hr) submitted Audit Time Cost & Budget for Level 1 Manager review.',
+        'Alice Tan (Executor L1 — RM50/hr) submitted Ing Wang & Co. (Firm No. AF-1499) Audit Time Cost & Budget for Level 1 Manager review.',
       details: [
+        { label: 'Entity', value: 'Ing Wang & Co. (Firm No. AF-1499)' },
         { label: 'Planned Cap', value: '93.0 / 182.7 hrs (90% max)' },
         { label: '1st Review Date', value: '07 Dec 2026 (Next Working Day)' },
       ],
@@ -717,30 +818,13 @@ export function createSeedNotifications(): EngagementNotification[] {
       trigger_event: 'SUBMITTED_TO_LEVEL_2',
       recipient_ids: ['staff-partner-1'],
       recipient_labels: ['Dato’ Raymond Chong (Partner L2)'],
-      title: 'Direct Level 2 Review (Accounts) — Level 1 Bypassed',
+      title: '[TJW Group] Direct Level 2 Review (Accounts) — Level 1 Bypassed',
       message:
-        'Alice Tan submitted SENTRAL BOUTIQUE RETAIL SDN. BHD. (Accounts). Routed directly to Partner for CY Fee & MBRS Fee decision.',
+        'Alice Tan submitted SENTRAL BOUTIQUE RETAIL SDN. BHD. under TJW Group (Accounts). Routed directly to Partner for CY Fee & MBRS Fee decision.',
       details: [
+        { label: 'Entity', value: 'TJW Group' },
         { label: 'Department', value: 'Accounts (Level 1 Bypassed)' },
         { label: 'Fixed Quote', value: 'RM 9,600' },
-      ],
-      read_by: [],
-    },
-    {
-      id: 'notif-seed-admin',
-      engagement_id: 'ENG-2026-002',
-      client_name: 'APEX PRECISION LOGISTICS SDN. BHD.',
-      department: 'AUDIT',
-      timestamp: '2026-11-18T17:10:00.000Z',
-      trigger_event: 'AUDIT_ADMIN_HANDOVER',
-      recipient_ids: ['staff-audit-admin'],
-      recipient_labels: ['Mei Ling Khor (Audit Admin)'],
-      title: 'Ready for Handover: Download .docx Fee Letter',
-      message:
-        'Dato’ Raymond Chong finalized Level 2 Approval for APEX PRECISION LOGISTICS SDN. BHD. (CY Fee RM 22,000 + MBRS RM 1,800). Download .docx letter and mark Work Completed.',
-      details: [
-        { label: 'CY Audit Fee', value: 'RM 22,000' },
-        { label: 'MBRS Fee', value: 'RM 1,800' },
       ],
       read_by: [],
     },

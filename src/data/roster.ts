@@ -89,20 +89,6 @@ export function createSeedRoster(): StaffMember[] {
       account_status: 'ACTIVE',
     },
     {
-      id: 'staff-audit-admin',
-      name: 'Mei Ling Khor',
-      title: 'Audit Admin (Handover Coordinator)',
-      roles: ['AUDIT_ADMIN'],
-      role: 'AUDIT_ADMIN',
-      departments: ['AUDIT'],
-      executor_tier: 'L1',
-      email: 'meiling.khor@meridian-firm.my',
-      is_active: true,
-      is_locked: false,
-      failed_login_attempts: 0,
-      account_status: 'ACTIVE',
-    },
-    {
       id: 'staff-sys-admin',
       name: 'Hafizuddin Razak',
       title: 'System Administrator',
@@ -139,27 +125,31 @@ export function getStoredDepartmentRoster(): StaffMember[] {
     if (saved) {
       const parsed = JSON.parse(saved);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed.map((s) => {
-          const roles = Array.isArray(s.roles) && s.roles.length > 0
-            ? s.roles
-            : s.role
-            ? [s.role]
-            : ['EXECUTOR'];
-          const departments: Department[] =
-            Array.isArray(s.departments) && s.departments.length > 0
-              ? s.departments
-              : ['AUDIT'];
-          return {
-            ...s,
-            roles,
-            role: roles[0] || null,
-            departments,
-            executor_tier: s.executor_tier || 'L1',
-            is_active: s.is_active !== undefined ? s.is_active : true,
-            is_locked: Boolean(s.is_locked),
-            failed_login_attempts: Number(s.failed_login_attempts || 0),
-          } as StaffMember;
-        });
+        return parsed
+          .filter((s) => s.id !== 'staff-audit-admin')
+          .map((s) => {
+            const rawRoles: string[] = Array.isArray(s.roles) && s.roles.length > 0
+              ? s.roles
+              : s.role
+              ? [s.role]
+              : ['EXECUTOR'];
+            const cleanedRoles = rawRoles.filter((r) => r !== 'AUDIT_ADMIN');
+            const roles = (cleanedRoles.length > 0 ? cleanedRoles : ['EXECUTOR']) as StaffMember['roles'];
+            const departments: Department[] =
+              Array.isArray(s.departments) && s.departments.length > 0
+                ? s.departments
+                : ['AUDIT'];
+            return {
+              ...s,
+              roles,
+              role: roles[0] || null,
+              departments,
+              executor_tier: s.executor_tier || 'L1',
+              is_active: s.is_active !== undefined ? s.is_active : true,
+              is_locked: Boolean(s.is_locked),
+              failed_login_attempts: Number(s.failed_login_attempts || 0),
+            } as StaffMember;
+          });
       }
     }
   } catch {

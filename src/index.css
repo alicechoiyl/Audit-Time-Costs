@@ -13,23 +13,50 @@
   :root {
     --surface-canvas: #EFE8DD;
     --surface-card: #FFFFFF;
-    --surface-subtle: #F7F3EC;
+    --surface-subtle: #F8F6F2;
+    --surface-border: #E2DDD5;
     --brand-charcoal: #303841;
     --brand-teal: #76ABAE;
     --brand-coral: #FF5722;
+    --brand-coral-tint: #FFF5F2;
+    --ink-primary: #1E293B;
+    --ink-placeholder: #94A3B8;
+    --status-positive-text: #15803D;
+    --status-positive-bg: #F0FDF4;
+    --status-positive-border: #BBF7D0;
+    --status-warning-text: #B45309;
+    --status-warning-bg: #FFFBEB;
+    --status-warning-border: #FDE68A;
+    --status-negative-text: #B91C1C;
+    --status-negative-bg: #FEF2F2;
+    --status-negative-border: #FECACA;
+    --status-neutral-text: #64748B;
+    --status-neutral-bg: #F1F5F9;
   }
 
   html {
     font-family: var(--font-sans);
     background-color: #EFE8DD;
-    color: #303841;
+    color: #1E293B;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 
   body {
     background-color: #EFE8DD;
-    color: #303841;
+    color: #1E293B;
+  }
+
+  input,
+  select,
+  textarea {
+    color: #1E293B;
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: #94A3B8;
+    opacity: 1;
   }
 
   .tabular-nums {
@@ -38,13 +65,28 @@
 }
 
 @media print {
+  @page {
+    size: A4 portrait;
+    margin: 12mm;
+  }
   .no-print {
     display: none !important;
   }
   .print-only {
     display: block !important;
   }
+  .print-signature-block,
+  .print-avoid-break {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+  .print-section-heading {
+    break-after: avoid !important;
+    page-break-after: avoid !important;
+  }
   body {
     background: #ffffff !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
 }

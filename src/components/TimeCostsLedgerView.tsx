@@ -15,6 +15,7 @@ import {
   getCapacityShortLabel,
   getChargeRateForCapacity,
   getDepartmentLabel,
+  getEngagementJobReference,
   getExecutorCapacityForTier,
 } from '../utils/rpg7';
 import { evaluateEngagementAccess, hasRole } from '../utils/permissions';
@@ -245,7 +246,7 @@ export const TimeCostsLedgerView: React.FC<TimeCostsLedgerViewProps> = ({
                   {(filteredForDept.length > 0 ? filteredForDept : loggableEngagements).map(
                     (eng) => (
                       <option key={eng.engagement_id} value={eng.engagement_id}>
-                        [{getDepartmentLabel(eng.department)}] {eng.client_info.client_name || eng.engagement_id}
+                        [{getEngagementJobReference(eng)}] {eng.client_info.client_name || eng.engagement_id}
                       </option>
                     )
                   )}
@@ -397,7 +398,7 @@ export const TimeCostsLedgerView: React.FC<TimeCostsLedgerViewProps> = ({
                 .filter((g) => visibleEngagementIds.has(g.engagement_id))
                 .map((g) => (
                   <option key={g.engagement_id} value={g.engagement_id}>
-                    {g.engagement_id} · {g.client_info.client_name || 'Untitled'}
+                    {getEngagementJobReference(g)} · {g.client_info.client_name || 'Untitled'}
                   </option>
                 ))}
             </select>
@@ -459,8 +460,9 @@ export const TimeCostsLedgerView: React.FC<TimeCostsLedgerViewProps> = ({
                         >
                           {eng?.client_info.client_name || entry.engagement_id}
                         </button>
-                        <p className="text-[11px] text-[#303841]/60">
-                          {entry.engagement_id} · {getDepartmentLabel(entry.department)}
+                        <p className="text-[11px] text-[#303841]/60 font-mono">
+                          {eng ? getEngagementJobReference(eng) : entry.engagement_id} ·{' '}
+                          {getDepartmentLabel(entry.department)}
                         </p>
                       </td>
                       <td className="px-4 py-3">

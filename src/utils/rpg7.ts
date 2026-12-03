@@ -5,9 +5,12 @@ import type {
   EngagementStatus,
   ExecutorTier,
   MilestoneStep,
+  OptionalFeeStatus,
+  PartnerFeeSourceTag,
   Rpg7ScaleResult,
   Rpg7Summary,
   Rpg7TierBreakdown,
+  TargetFeeCategory,
 } from '../types/audit';
 
 export const HOURS_PER_WORKING_DAY = 7.5;
@@ -95,42 +98,168 @@ export function getCapacityShortLabel(capacity: ActingCapacity | string | null |
   }
 }
 
+export interface ActiveFeePoolBreakdown {
+  activeFeePool: number;
+  effectiveAuditFee: number;
+  effectiveCompilationFee: number;
+  effectiveServiceFee: number;
+  serviceType: 'Audit' | 'Compilation';
+  serviceSourceLabel: string;
+  effectiveTaxFee: number;
+  taxSourceLabel: string;
+  rpg7MinFee: number;
+  breakdownText: string;
+  detailTooltip: string;
+}
+
+/**
+ * Determine Active Fee Pool and component breakdown:
+ * Active Fee Pool = Effective Service Fee (Audit OR Compilation) + Effective Tax Fee
+ */
+export function computeActiveFeePoolBreakdown(eng: {
+  department?: Department;
+  financials?: Partial<AuditEngagement['financials']>;
+  prior_fees: AuditEngagement['prior_fees'];
+  quotation: AuditEngagement['quotation'];
+  approvals?: Partial<AuditEngagement['approvals']>;
+}): ActiveFeePoolBreakdown {
+  const dept: Department = eng.department || 'AUDIT';
+  const cyRevenue = Math.max(0, Number(eng.financials?.cy_revenue) || 0);
+  const cyAssets = Math.max(0, Number(eng.financials?.cy_assets) || 0);
+  const cyExpenses = Math.max(0, Number(eng.financials?.cy_expenses) || 0);
+  const pyAuditRaw = eng.prior_fees.newly_incorporated
+    ? 0
+    : Math.max(0, Number(eng.prior_fees.py_audit_fee) || 0);
+
+  const rpg7 = calculateRpg7Summary(cyRevenue, cyAssets, cyExpenses, pyAuditRaw);
+  const rpg7MinFee = rpg7.recommendedMinFee;
+
+  const isQuoteIssued = Boolean(eng.quotation.quotation_issued);
+  const auditIsFixedQuote = isQuoteIssued && !isQuotationRowRange(eng.quotation, 'audit');
+  const compilationIsFixedQuote =
+    isQuoteIssued && !isQuotationRowRange(eng.quotation, 'compilation');
+  const taxIsFixedQuote = isQuoteIssued && !isQuotationRowRange(eng.quotation, 'tax');
+
+  // A. Effective Audit Fee
+  const quotedAudit = Math.max(0, Number(eng.quotation.fixed_audit_fee) || 0);
+  const isAuditApplicable = dept === 'AUDIT' || pyAuditRaw > 0 || quotedAudit > 0;
+
+  let effectiveAuditFee = 0;
+  let auditSourceLabel = 'N/A';
+  if (auditIsFixedQuote && quotedAudit > 0) {
+    effectiveAuditFee = quotedAudit;
+    auditSourceLabel = `Quoted Audit Fee (${formatRM(quotedAudit)})`;
+  } else if (pyAuditRaw > 0) {
+    effectiveAuditFee = Math.min(pyAuditRaw, rpg7MinFee);
+    auditSourceLabel = `min(Last Year ${formatRM(pyAuditRaw)}, RPG 7 Min ${formatRM(rpg7MinFee)})`;
+  } else if (isAuditApplicable) {
+    effectiveAuditFee = rpg7MinFee;
+    auditSourceLabel = `MIA RPG 7 Min (${formatRM(rpg7MinFee)})`;
+  }
+
+  // B. Effective Compilation Fee
+  const quotedCompilation = Math.max(
+    0,
+    Number(eng.quotation.fixed_compilation_fee) || 0
+  );
+  const pyCompilation =
+    eng.prior_fees.newly_incorporated
+      ? 0
+      : Math.max(0, Number(eng.prior_fees.py_compilation_fee) || 0);
+
+  let effectiveCompilationFee = 0;
+  let compilationSourceLabel = 'N/A';
+  if (compilationIsFixedQuote && quotedCompilation > 0) {
+    effectiveCompilationFee = quotedCompilation;
+    compilationSourceLabel = `Quoted Compilation Fee (${formatRM(quotedCompilation)})`;
+  } else {
+    effectiveCompilationFee = pyCompilation;
+    compilationSourceLabel = eng.prior_fees.newly_incorporated
+      ? 'Newly Incorporated (RM 0)'
+      : `Last Year Compilation (${formatRM(pyCompilation)})`;
+  }
+
+  // C. Effective Service Fee (Audit OR Compilation — Never Both)
+  let serviceType: 'Audit' | 'Compilation' = dept === 'AUDIT' ? 'Audit' : 'Compilation';
+  let effectiveServiceFee = 0;
+  let serviceSourceLabel = '';
+
+  if (dept === 'AUDIT') {
+    if (effectiveAuditFee > 0 || effectiveCompilationFee === 0) {
+      serviceType = 'Audit';
+      effectiveServiceFee = effectiveAuditFee;
+      serviceSourceLabel = auditSourceLabel;
+    } else {
+      serviceType = 'Compilation';
+      effectiveServiceFee = effectiveCompilationFee;
+      serviceSourceLabel = compilationSourceLabel;
+    }
+  } else {
+    if (effectiveCompilationFee > 0 || effectiveAuditFee === 0) {
+      serviceType = 'Compilation';
+      effectiveServiceFee = effectiveCompilationFee;
+      serviceSourceLabel = compilationSourceLabel;
+    } else {
+      serviceType = 'Audit';
+      effectiveServiceFee = effectiveAuditFee;
+      serviceSourceLabel = auditSourceLabel;
+    }
+  }
+
+  // D. Effective Tax Fee
+  const quotedTax = Math.max(0, Number(eng.quotation.fixed_tax_fee) || 0);
+  const pyTax =
+    eng.prior_fees.newly_incorporated || eng.prior_fees.tax_agent_external
+      ? 0
+      : Math.max(0, Number(eng.prior_fees.py_tax_fee) || 0);
+
+  let effectiveTaxFee = 0;
+  let taxSourceLabel = '';
+  if (taxIsFixedQuote && quotedTax > 0) {
+    effectiveTaxFee = quotedTax;
+    taxSourceLabel = `Quoted Tax Fee (${formatRM(quotedTax)})`;
+  } else {
+    effectiveTaxFee = pyTax;
+    taxSourceLabel = eng.prior_fees.newly_incorporated
+      ? 'Newly Incorporated (RM 0)'
+      : eng.prior_fees.tax_agent_external
+      ? 'External Tax Agent (RM 0)'
+      : `Last Year Tax (${formatRM(pyTax)})`;
+  }
+
+  const activeFeePool = effectiveServiceFee + effectiveTaxFee;
+  const breakdownText = `${serviceType} ${formatRM(effectiveServiceFee)} + Tax ${formatRM(
+    effectiveTaxFee
+  )} = ${formatRM(activeFeePool)}`;
+  const detailTooltip = `${serviceType}: ${serviceSourceLabel} | Tax: ${taxSourceLabel}`;
+
+  return {
+    activeFeePool,
+    effectiveAuditFee,
+    effectiveCompilationFee,
+    effectiveServiceFee,
+    serviceType,
+    serviceSourceLabel,
+    effectiveTaxFee,
+    taxSourceLabel,
+    rpg7MinFee,
+    breakdownText,
+    detailTooltip,
+  };
+}
+
 /**
  * Determine Active Engagement Fee pool for allowable fieldwork hour calculation:
- * Uses Decided CY Fee (if set), or Fixed Quoted Fee (if fixed quote issued),
- * otherwise Prior Year Audit Fee (+ Prior Year Tax Fee if handled by firm).
+ * Active Fee Pool = Effective Service Fee (Audit OR Compilation) + Effective Tax Fee.
  */
 export function computeActiveEngagementFee(eng: {
+  department?: Department;
+  financials?: Partial<AuditEngagement['financials']>;
   prior_fees: AuditEngagement['prior_fees'];
   quotation: AuditEngagement['quotation'];
   approvals?: Partial<AuditEngagement['approvals']>;
 }): number {
-  if (eng.approvals?.decided_cy_audit_fee && eng.approvals.decided_cy_audit_fee > 0) {
-    const taxPool =
-      eng.prior_fees.tax_handled_by_firm && !eng.prior_fees.tax_agent_external
-        ? Math.max(0, eng.prior_fees.py_tax_fee || 0)
-        : 0;
-    return eng.approvals.decided_cy_audit_fee + taxPool;
-  }
-
-  if (
-    eng.quotation.quotation_issued &&
-    eng.quotation.quotation_type === 'FIXED' &&
-    eng.quotation.fixed_audit_fee > 0
-  ) {
-    const taxQuote = eng.quotation.tax_included ? Math.max(0, eng.quotation.fixed_tax_fee || 0) : 0;
-    return eng.quotation.fixed_audit_fee + taxQuote;
-  }
-
-  const pyAudit = eng.prior_fees.newly_incorporated
-    ? 0
-    : Math.max(0, eng.prior_fees.py_audit_fee || 0);
-  const pyTax =
-    eng.prior_fees.tax_handled_by_firm && !eng.prior_fees.tax_agent_external
-      ? Math.max(0, eng.prior_fees.py_tax_fee || 0)
-      : 0;
-
-  return pyAudit + pyTax;
+  return computeActiveFeePoolBreakdown(eng).activeFeePool;
 }
 
 /**
@@ -239,6 +368,8 @@ export function computeAutoMilestones(
   };
 }
 
+export const RPG7_MIN_FLOOR_RM = 800;
+
 /**
  * MIA RPG 7 (Revised) — Gross Revenue & Total Assets (Excl. Intangibles) Progressive Scale
  */
@@ -255,6 +386,7 @@ export function calculateRevenueOrAssetsRpg7(
       inputAmount: safeAmount,
       recommendedFee: 20_000,
       isNegotiableFloor: true,
+      isMinFloorApplied: false,
       floorThreshold,
       breakdown: [
         {
@@ -295,18 +427,39 @@ export function calculateRevenueOrAssetsRpg7(
     remaining = Math.max(0, remaining - tier.cap);
   }
 
+  const computedFee = Math.round(totalFee);
+  if (computedFee === 0) {
+    return {
+      basis,
+      inputAmount: safeAmount,
+      recommendedFee: RPG7_MIN_FLOOR_RM,
+      isNegotiableFloor: false,
+      isMinFloorApplied: true,
+      floorThreshold,
+      breakdown: [
+        {
+          band: 'Minimum Floor (Zero / Dormant Basis)',
+          amountInBand: safeAmount,
+          rateLabel: 'Min Floor',
+          fee: RPG7_MIN_FLOOR_RM,
+        },
+      ],
+    };
+  }
+
   return {
     basis,
     inputAmount: safeAmount,
-    recommendedFee: Math.round(totalFee),
+    recommendedFee: computedFee,
     isNegotiableFloor: false,
+    isMinFloorApplied: false,
     floorThreshold,
     breakdown,
   };
 }
 
 /**
- * MIA RPG 7 (Revised) — Total Operating Expenses Progressive Scale
+ * MIA RPG 7 (Revised) — Total Expenses Progressive Scale
  */
 export function calculateOpExRpg7(amount: number): Rpg7ScaleResult {
   const safeAmount = Math.max(0, Number.isFinite(amount) ? amount : 0);
@@ -337,14 +490,46 @@ export function calculateOpExRpg7(amount: number): Rpg7ScaleResult {
     remaining = Math.max(0, remaining - tier.cap);
   }
 
+  const computedFee = Math.round(totalFee);
+  if (computedFee === 0) {
+    return {
+      basis: 'Total Expenses',
+      inputAmount: safeAmount,
+      recommendedFee: RPG7_MIN_FLOOR_RM,
+      isNegotiableFloor: false,
+      isMinFloorApplied: true,
+      floorThreshold: 2_000_000,
+      breakdown: [
+        {
+          band: 'Minimum Floor (Zero / Dormant Basis)',
+          amountInBand: safeAmount,
+          rateLabel: 'Min Floor',
+          fee: RPG7_MIN_FLOOR_RM,
+        },
+      ],
+    };
+  }
+
   return {
-    basis: 'Total Operating Expenses',
+    basis: 'Total Expenses',
     inputAmount: safeAmount,
-    recommendedFee: Math.round(totalFee),
+    recommendedFee: computedFee,
     isNegotiableFloor: false,
+    isMinFloorApplied: false,
     floorThreshold: 2_000_000,
     breakdown,
   };
+}
+
+export function getRpg7ShortBasisLabel(basis: Rpg7ScaleResult['basis']): string {
+  switch (basis) {
+    case 'Gross Revenue':
+      return 'Revenue';
+    case 'Total Assets (Excl. Intangibles)':
+      return 'Total Assets';
+    case 'Total Expenses':
+      return 'Total Expenses';
+  }
 }
 
 export function calculateRpg7Summary(
@@ -357,25 +542,92 @@ export function calculateRpg7Summary(
   const assets = calculateRevenueOrAssetsRpg7(assetsAmount, 'Total Assets (Excl. Intangibles)');
   const expenses = calculateOpExRpg7(expensesAmount);
 
-  const scales = [revenue, assets, expenses];
-  const highestBenchmark = scales.reduce((best, curr) =>
-    curr.recommendedFee > best.recommendedFee ? curr : best
+  const sortedScales = [revenue, assets, expenses].sort(
+    (a, b) => b.recommendedFee - a.recommendedFee
   );
+  const topTwoBases: [Rpg7ScaleResult, Rpg7ScaleResult] = [sortedScales[0], sortedScales[1]];
+  const topTwoShortLabels: [string, string] = [
+    getRpg7ShortBasisLabel(topTwoBases[0].basis),
+    getRpg7ShortBasisLabel(topTwoBases[1].basis),
+  ];
 
-  const shortfallVsPy = Math.max(0, highestBenchmark.recommendedFee - pyAuditFee);
+  const rawAverageExact =
+    (topTwoBases[0].recommendedFee + topTwoBases[1].recommendedFee) / 2;
+  const isMinFloorApplied =
+    rawAverageExact < RPG7_MIN_FLOOR_RM ||
+    Boolean(topTwoBases[0].isMinFloorApplied && topTwoBases[1].isMinFloorApplied);
+  const recommendedMinFeeExact = Math.max(rawAverageExact, RPG7_MIN_FLOOR_RM);
+  const recommendedMinFee = Math.max(Math.round(rawAverageExact), RPG7_MIN_FLOOR_RM);
+  const activeBasisLabel = `Avg of Top 2 (${topTwoShortLabels[0]} & ${topTwoShortLabels[1]})`;
+
+  const highestBenchmark = {
+    basis: activeBasisLabel,
+    inputAmount: topTwoBases[0].inputAmount,
+    recommendedFee: recommendedMinFee,
+    isNegotiableFloor: topTwoBases[0].isNegotiableFloor && topTwoBases[1].isNegotiableFloor,
+    floorThreshold: topTwoBases[0].floorThreshold,
+    breakdown: topTwoBases[0].breakdown,
+  };
+
+  const shortfallVsPy = Math.max(0, recommendedMinFee - pyAuditFee);
   const recoveryPercent =
-    highestBenchmark.recommendedFee > 0
-      ? (pyAuditFee / highestBenchmark.recommendedFee) * 100
-      : 0;
+    recommendedMinFee > 0 ? (pyAuditFee / recommendedMinFee) * 100 : 0;
 
   return {
     revenue,
     expenses,
     assets,
+    topTwoBases,
+    topTwoShortLabels,
+    recommendedMinFee,
+    recommendedMinFeeExact,
+    isMinFloorApplied,
+    activeBasisLabel,
     highestBenchmark,
     shortfallVsPy,
     recoveryPercent,
   };
+}
+
+export function getRpg7BasisRank(
+  rpg7: Rpg7Summary,
+  basis: Rpg7ScaleResult['basis']
+): 1 | 2 | null {
+  if (rpg7.recommendedMinFee <= 0) return null;
+  if (rpg7.topTwoBases[0].basis === basis) return 1;
+  if (rpg7.topTwoBases[1].basis === basis) return 2;
+  return null;
+}
+
+export function getCompanyAddressLines(
+  clientInfo: AuditEngagement['client_info']
+): [string, string, string, string] {
+  const hasStructured =
+    clientInfo.company_address_line1 !== undefined ||
+    clientInfo.company_address_line2 !== undefined ||
+    clientInfo.company_address_line3 !== undefined ||
+    clientInfo.company_address_line4 !== undefined;
+
+  if (hasStructured) {
+    return [
+      clientInfo.company_address_line1 ?? '',
+      clientInfo.company_address_line2 ?? '',
+      clientInfo.company_address_line3 ?? '',
+      clientInfo.company_address_line4 ?? '',
+    ];
+  }
+
+  const legacyLines = (clientInfo.company_address || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  return [
+    legacyLines[0] ?? '',
+    legacyLines[1] ?? '',
+    legacyLines[2] ?? '',
+    legacyLines.slice(3).join(', '),
+  ];
 }
 
 export function calculateWorkingDaysBetween(startDate: string, endDate: string): number {
@@ -402,6 +654,71 @@ export function calculateYoYPercent(cy: number, py: number): number | null {
     return cy > 0 ? 100 : null;
   }
   return ((cy - py) / py) * 100;
+}
+
+export interface FinancialVariance {
+  diffRm: number;
+  pct: number | null;
+  direction: 'INCREASE' | 'DECREASE' | 'NO_CHANGE';
+  rmText: string;
+  pctText: string;
+  inlineText: string;
+}
+
+export function calculateFinancialVariance(cy: number, py: number): FinancialVariance {
+  const safeCy = Number.isFinite(cy) ? cy : 0;
+  const safePy = Number.isFinite(py) ? py : 0;
+  const diffRm = safeCy - safePy;
+
+  if (safeCy === safePy) {
+    return {
+      diffRm: 0,
+      pct: 0,
+      direction: 'NO_CHANGE',
+      rmText: 'RM 0',
+      pctText: '(0.0%)',
+      inlineText: 'RM 0 (0.0%)',
+    };
+  }
+
+  if (safePy <= 0 && safeCy > 0) {
+    const rmText = `+${formatRM(safeCy)}`;
+    const pctText = '(N/A — PY RM 0)';
+    return {
+      diffRm: safeCy,
+      pct: null,
+      direction: 'INCREASE',
+      rmText,
+      pctText,
+      inlineText: `${rmText} ${pctText}`,
+    };
+  }
+
+  const pct = safePy > 0 ? (diffRm / safePy) * 100 : 0;
+
+  if (diffRm > 0) {
+    const rmText = `+${formatRM(diffRm)}`;
+    const pctText = `(+${pct.toFixed(1)}%)`;
+    return {
+      diffRm,
+      pct,
+      direction: 'INCREASE',
+      rmText,
+      pctText,
+      inlineText: `${rmText} ${pctText}`,
+    };
+  }
+
+  const rmText = `(${formatRM(Math.abs(diffRm))})`;
+  const pctText = `(${pct.toFixed(1)}%)`;
+  return {
+    diffRm,
+    pct,
+    direction: 'DECREASE',
+    rmText,
+    pctText,
+    inlineText: `${rmText} ${pctText}`,
+  };
 }
 
 export function formatRM(amount: number | null | undefined, showDecimals = false): string {
@@ -433,6 +750,24 @@ export function formatDateDisplay(isoDate: string): string {
     day: '2-digit',
     month: 'short',
     year: 'numeric',
+  });
+}
+
+export function formatDateTimeDisplay(isoDateTime: string): string {
+  if (!isoDateTime) return '—';
+  const d = new Date(isoDateTime);
+  if (Number.isNaN(d.getTime())) return isoDateTime;
+  const hasTime = /T\d{2}:\d{2}/.test(isoDateTime);
+  if (!hasTime) {
+    return formatDateDisplay(isoDateTime);
+  }
+  return d.toLocaleString('en-MY', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
   });
 }
 
@@ -473,3 +808,909 @@ export function getDepartmentLabel(dept: Department): string {
       return 'Finance';
   }
 }
+
+export interface DepartmentFirmEntity {
+  firmName: string;
+  firmNo: string | null;
+  credentialLine: string | null;
+  displayWithReg: string;
+  headerTitle: string;
+  subtitle: string;
+}
+
+/**
+ * Department-Based Firm Entity Mapping:
+ * - Audit ONLY: Ing Wang & Co. (Firm No. AF-1499), Chartered Accountants (M)
+ * - Accounts & Finance ONLY: TJW Group (never Ing Wang & Co. or Firm No. AF-1499)
+ */
+export function getDepartmentFirmEntity(dept: Department): DepartmentFirmEntity {
+  if (dept === 'AUDIT') {
+    return {
+      firmName: 'Ing Wang & Co.',
+      firmNo: 'Firm No. AF-1499',
+      credentialLine: 'Chartered Accountants (M)',
+      displayWithReg: 'Ing Wang & Co. (Firm No. AF-1499)',
+      headerTitle: 'ING WANG & CO. (FIRM NO. AF-1499)',
+      subtitle: 'Chartered Accountants (M)',
+    };
+  }
+  return {
+    firmName: 'TJW Group',
+    firmNo: null,
+    credentialLine: null,
+    displayWithReg: 'TJW Group',
+    headerTitle: 'TJW GROUP',
+    subtitle: `${getDepartmentLabel(dept)} Department`,
+  };
+}
+
+/**
+ * Extracts the 4-digit Financial Year from an ISO FYE date string (e.g. '2026-06-30' -> '2026').
+ */
+export function extractFyeYear(fyeDate?: string): string {
+  if (!fyeDate) return '';
+  const isoMatch = fyeDate.trim().match(/^(\d{4})/);
+  if (isoMatch) return isoMatch[1];
+  const parsed = new Date(fyeDate);
+  if (!Number.isNaN(parsed.getTime())) {
+    return String(parsed.getFullYear());
+  }
+  return '';
+}
+
+/**
+ * Returns the display/document Job Reference Number:
+ * - For Audit department: dynamically combines [File Number]/[FYE Year] (e.g. 'AUD-1042/2026').
+ * - For Accounts & Finance departments: retains the standard auto-generated engagement ID (e.g. 'ACC-2026-003', 'FIN-2026-004').
+ */
+export function getEngagementJobReference(
+  engagement: Pick<AuditEngagement, 'engagement_id' | 'department' | 'client_info'>
+): string {
+  if (engagement.department !== 'AUDIT') {
+    return engagement.engagement_id;
+  }
+
+  const fileNo = engagement.client_info.file_number?.trim() || '';
+  const fyeYear = extractFyeYear(engagement.client_info.fye_date);
+
+  if (fileNo && fyeYear) {
+    return `${fileNo}/${fyeYear}`;
+  }
+  if (fileNo) {
+    return `${fileNo}/YYYY`;
+  }
+  if (fyeYear) {
+    return `Pending File No./${fyeYear}`;
+  }
+  return 'Pending File No.';
+}
+
+/**
+ * Returns a filesystem-safe reference prefix for PDF / .docx export filenames
+ * (e.g. 'AUD-1042/2026' -> 'AUD-1042_2026').
+ */
+export function getSafeReferenceFilenamePart(
+  engagement: Pick<AuditEngagement, 'engagement_id' | 'department' | 'client_info'>
+): string {
+  if (engagement.department !== 'AUDIT') {
+    return engagement.engagement_id.replace(/[^a-zA-Z0-9-]+/g, '_');
+  }
+  const fileNo = engagement.client_info.file_number?.trim() || '';
+  const fyeYear = extractFyeYear(engagement.client_info.fye_date);
+  const raw = fileNo && fyeYear ? `${fileNo}_${fyeYear}` : fileNo || engagement.engagement_id;
+  return raw.replace(/[^a-zA-Z0-9-]+/g, '_').replace(/^_+|_+$/g, '') || engagement.engagement_id;
+}
+
+export interface ResolvedOptionalFee {
+  status: OptionalFeeStatus;
+  numericAmount: number;
+  rangeMin?: number;
+  rangeMax?: number;
+  isRange?: boolean;
+  isNumericConfirmed: boolean;
+  displayText: string;
+}
+
+export function resolveOptionalFeeDisplay(
+  fee: number | null | undefined,
+  explicitStatus?: OptionalFeeStatus,
+  rangeMin?: number | null,
+  rangeMax?: number | null
+): ResolvedOptionalFee {
+  if (explicitStatus === 'TO_BE_DECIDED') {
+    return {
+      status: 'TO_BE_DECIDED',
+      numericAmount: 0,
+      isNumericConfirmed: false,
+      displayText: 'To be decided later',
+    };
+  }
+  if (explicitStatus === 'RANGE') {
+    const minVal = Math.max(0, Number(rangeMin) || 0);
+    const maxVal = Math.max(minVal, Number(rangeMax) || 0);
+    return {
+      status: 'RANGE',
+      numericAmount: 0,
+      rangeMin: minVal,
+      rangeMax: maxVal,
+      isRange: true,
+      isNumericConfirmed: false,
+      displayText: `${formatRM(minVal)} ~ ${formatRM(maxVal)}`,
+    };
+  }
+  if (explicitStatus === 'N_A') {
+    return {
+      status: 'N_A',
+      numericAmount: 0,
+      isNumericConfirmed: false,
+      displayText: 'N/A',
+    };
+  }
+  if (fee !== null && fee !== undefined && fee > 0) {
+    return {
+      status: 'CONFIRMED',
+      numericAmount: fee,
+      isNumericConfirmed: true,
+      displayText: formatRM(fee),
+    };
+  }
+  return {
+    status: 'N_A',
+    numericAmount: 0,
+    isNumericConfirmed: false,
+    displayText: 'N/A',
+  };
+}
+
+export const TARGET_FEE_CATEGORY_OPTIONS: {
+  value: TargetFeeCategory;
+  label: string;
+  shortLabel: string;
+  pdfRowLabel: string;
+  inputLabel: string;
+  isOptionalStatusFee: boolean;
+}[] = [
+  {
+    value: 'AUDIT_FEE',
+    label: 'Audit Fee',
+    shortLabel: 'Confirmed CY Audit Fee',
+    pdfRowLabel: 'Confirmed Current Year Audit Fee (RM)',
+    inputLabel: 'Current Year Audit Fee (RM) *',
+    isOptionalStatusFee: false,
+  },
+  {
+    value: 'COMPILATION_FEE',
+    label: 'Compilation Fee',
+    shortLabel: 'Confirmed CY Compilation Fee',
+    pdfRowLabel: 'Confirmed Current Year Compilation Fee (RM)',
+    inputLabel: 'Current Year Compilation Fee (RM) *',
+    isOptionalStatusFee: false,
+  },
+  {
+    value: 'MBRS_CONVERSION_FEE',
+    label: 'MBRS Conversion Fee',
+    shortLabel: 'MBRS Fee',
+    pdfRowLabel: 'Confirmed MBRS Conversion Fee (RM)',
+    inputLabel: 'MBRS Conversion Fee (RM)',
+    isOptionalStatusFee: true,
+  },
+  {
+    value: 'TAX_FEE',
+    label: 'Tax Fee',
+    shortLabel: 'Tax Fee',
+    pdfRowLabel: 'Confirmed Tax Fee (RM)',
+    inputLabel: 'Tax Fee (RM)',
+    isOptionalStatusFee: true,
+  },
+  {
+    value: 'MITRS_SUBMISSION_FEE',
+    label: 'MITRS Submission Fee',
+    shortLabel: 'MITRS Fee',
+    pdfRowLabel: 'Confirmed MITRS Submission Fee (RM)',
+    inputLabel: 'MITRS Submission Fee (RM)',
+    isOptionalStatusFee: true,
+  },
+];
+
+const TARGET_FEE_ORDER: TargetFeeCategory[] = TARGET_FEE_CATEGORY_OPTIONS.map((o) => o.value);
+
+export function sortTargetFeeCategories(categories: TargetFeeCategory[]): TargetFeeCategory[] {
+  const set = new Set(categories);
+  return TARGET_FEE_ORDER.filter((cat) => set.has(cat));
+}
+
+export function getSelectedTargetFeeCategories(
+  engagement: Pick<AuditEngagement, 'department' | 'client_info'> & {
+    approvals?: Partial<AuditEngagement['approvals']>;
+  }
+): TargetFeeCategory[] {
+  if (Array.isArray(engagement.client_info.target_fee_categories)) {
+    return sortTargetFeeCategories(engagement.client_info.target_fee_categories);
+  }
+  if (engagement.client_info.target_fee_category) {
+    return [engagement.client_info.target_fee_category];
+  }
+  if (engagement.department === 'AUDIT') {
+    return ['AUDIT_FEE'];
+  }
+  return [];
+}
+
+export function getEffectiveTargetFeeCategory(
+  engagement: Pick<AuditEngagement, 'department' | 'client_info'>
+): TargetFeeCategory | null {
+  const selected = getSelectedTargetFeeCategories(engagement);
+  if (selected.includes('AUDIT_FEE')) return 'AUDIT_FEE';
+  if (selected.includes('COMPILATION_FEE')) return 'COMPILATION_FEE';
+  return selected[0] ?? engagement.client_info.target_fee_category ?? null;
+}
+
+export function getTargetFeeCategoryLabel(
+  category: TargetFeeCategory | null | undefined
+): string {
+  const found = TARGET_FEE_CATEGORY_OPTIONS.find((o) => o.value === category);
+  return found ? found.label : 'Not Selected';
+}
+
+export function getTargetFeeCategoriesLabel(
+  categories: TargetFeeCategory[] | null | undefined
+): string {
+  if (!categories || categories.length === 0) return 'Not Selected';
+  return sortTargetFeeCategories(categories)
+    .map((c) => getTargetFeeCategoryLabel(c))
+    .join(' · ');
+}
+
+export type ConfirmedFeeDecisionMode =
+  | 'FIXED'
+  | 'RANGE'
+  | 'TO_BE_DECIDED'
+  | 'N_A'
+  | 'PENDING';
+
+export function formatPartnerFeeSourceLabel(
+  sourceTag: PartnerFeeSourceTag | undefined,
+  decisionMode: ConfirmedFeeDecisionMode
+): string {
+  switch (sourceTag) {
+    case 'PY_SUGGESTED':
+      return 'PY Suggested';
+    case 'QUOTE_SUGGESTED':
+      return 'Quote Suggested';
+    case 'TU_SUGGESTED':
+      return 'TU Suggested';
+    case 'MANUAL_FIXED':
+      return 'Manual Fixed';
+    case 'MANUAL_RANGE':
+      return 'Manual Range';
+    case 'DEFERRED':
+      return 'Deferred';
+    default:
+      if (decisionMode === 'TO_BE_DECIDED') return 'Deferred';
+      if (decisionMode === 'RANGE') return 'Manual Range';
+      if (decisionMode === 'FIXED') return 'Manual Fixed';
+      if (decisionMode === 'N_A') return 'Not Applicable';
+      return 'Pending';
+  }
+}
+
+export interface ConfirmedFeeLineItem {
+  category: TargetFeeCategory;
+  label: string;
+  shortLabel: string;
+  pdfRowLabel: string;
+  isOptionalStatusFee: boolean;
+  decisionMode: ConfirmedFeeDecisionMode;
+  sourceTag?: PartnerFeeSourceTag;
+  sourceLabel: string;
+  statusLabel: string;
+  displayText: string;
+  numericAmount: number;
+  rangeMin?: number;
+  rangeMax?: number;
+  optionalResolved?: ResolvedOptionalFee;
+}
+
+export interface ConfirmedFeeBreakdown {
+  isApproved: boolean;
+  selectedCategories: TargetFeeCategory[];
+  items: ConfirmedFeeLineItem[];
+  totalConfirmed: number;
+  hasRangeFees: boolean;
+  hasDeferredFees: boolean;
+  totalRangeMin: number;
+  totalRangeMax: number;
+  totalConfirmedDisplay: string;
+}
+
+export function getConfirmedFeeBreakdown(
+  engagement: Pick<AuditEngagement, 'department' | 'status' | 'client_info' | 'approvals'>
+): ConfirmedFeeBreakdown {
+  const isApproved =
+    engagement.status === 'APPROVED_COMPLETED' || Boolean(engagement.approvals.partner_approved);
+
+  const selected = getSelectedTargetFeeCategories(engagement);
+  const activeSet = new Set<TargetFeeCategory>(selected);
+
+  // Preserve legacy approved optional fee values on older engagements that didn't store them in target_fee_categories
+  if (isApproved) {
+    if (
+      (engagement.approvals.decided_mbrs_fee && engagement.approvals.decided_mbrs_fee > 0) ||
+      engagement.approvals.decided_mbrs_status === 'TO_BE_DECIDED' ||
+      engagement.approvals.decided_mbrs_status === 'RANGE'
+    ) {
+      activeSet.add('MBRS_CONVERSION_FEE');
+    }
+    if (
+      (engagement.approvals.decided_tax_fee && engagement.approvals.decided_tax_fee > 0) ||
+      engagement.approvals.decided_tax_status === 'TO_BE_DECIDED' ||
+      engagement.approvals.decided_tax_status === 'RANGE'
+    ) {
+      activeSet.add('TAX_FEE');
+    }
+    if (
+      (engagement.approvals.decided_mitrs_fee && engagement.approvals.decided_mitrs_fee > 0) ||
+      engagement.approvals.decided_mitrs_status === 'TO_BE_DECIDED' ||
+      engagement.approvals.decided_mitrs_status === 'RANGE'
+    ) {
+      activeSet.add('MITRS_SUBMISSION_FEE');
+    }
+  }
+
+  const orderedCategories = sortTargetFeeCategories(Array.from(activeSet));
+  const hasAudit = activeSet.has('AUDIT_FEE');
+  const hasCompilation = activeSet.has('COMPILATION_FEE');
+
+  const resolveUnifiedCategory = (
+    cat: TargetFeeCategory,
+    rawFee: number | null | undefined,
+    rawStatus: OptionalFeeStatus | undefined,
+    rawRangeMin: number | null | undefined,
+    rawRangeMax: number | null | undefined,
+    rawSource: PartnerFeeSourceTag | undefined,
+    isPrimaryCategory: boolean
+  ): ConfirmedFeeLineItem => {
+    const meta = TARGET_FEE_CATEGORY_OPTIONS.find((o) => o.value === cat)!;
+
+    if (!isApproved) {
+      return {
+        category: cat,
+        label: meta.label,
+        shortLabel: meta.shortLabel,
+        pdfRowLabel: meta.pdfRowLabel,
+        isOptionalStatusFee: !isPrimaryCategory,
+        decisionMode: 'PENDING',
+        sourceTag: undefined,
+        sourceLabel: 'Pending',
+        statusLabel: isPrimaryCategory ? 'Pending Level 2 Decision' : 'Pending',
+        displayText: isPrimaryCategory ? 'Pending' : '—',
+        numericAmount: 0,
+      };
+    }
+
+    if (rawStatus === 'TO_BE_DECIDED') {
+      const resolved = resolveOptionalFeeDisplay(0, 'TO_BE_DECIDED');
+      return {
+        category: cat,
+        label: meta.label,
+        shortLabel: meta.shortLabel,
+        pdfRowLabel: meta.pdfRowLabel,
+        isOptionalStatusFee: !isPrimaryCategory,
+        decisionMode: 'TO_BE_DECIDED',
+        sourceTag: rawSource ?? 'DEFERRED',
+        sourceLabel: formatPartnerFeeSourceLabel(rawSource ?? 'DEFERRED', 'TO_BE_DECIDED'),
+        statusLabel: 'Deferred',
+        displayText: 'To be decided later',
+        numericAmount: 0,
+        optionalResolved: resolved,
+      };
+    }
+
+    if (rawStatus === 'RANGE') {
+      const resolved = resolveOptionalFeeDisplay(0, 'RANGE', rawRangeMin, rawRangeMax);
+      return {
+        category: cat,
+        label: meta.label,
+        shortLabel: meta.shortLabel,
+        pdfRowLabel: meta.pdfRowLabel,
+        isOptionalStatusFee: !isPrimaryCategory,
+        decisionMode: 'RANGE',
+        sourceTag: rawSource,
+        sourceLabel: formatPartnerFeeSourceLabel(rawSource, 'RANGE'),
+        statusLabel: 'Range Approved',
+        displayText: resolved.displayText,
+        numericAmount: 0,
+        rangeMin: resolved.rangeMin,
+        rangeMax: resolved.rangeMax,
+        optionalResolved: resolved,
+      };
+    }
+
+    if (rawStatus === 'N_A') {
+      const resolved = resolveOptionalFeeDisplay(0, 'N_A');
+      return {
+        category: cat,
+        label: meta.label,
+        shortLabel: meta.shortLabel,
+        pdfRowLabel: meta.pdfRowLabel,
+        isOptionalStatusFee: !isPrimaryCategory,
+        decisionMode: 'N_A',
+        sourceTag: undefined,
+        sourceLabel: 'Not Applicable',
+        statusLabel: 'Not Applicable',
+        displayText: 'N/A',
+        numericAmount: 0,
+        optionalResolved: resolved,
+      };
+    }
+
+    if (rawFee !== null && rawFee !== undefined && rawFee > 0) {
+      const numeric = Math.max(0, rawFee);
+      const resolved = resolveOptionalFeeDisplay(numeric, 'CONFIRMED');
+      return {
+        category: cat,
+        label: meta.label,
+        shortLabel: meta.shortLabel,
+        pdfRowLabel: meta.pdfRowLabel,
+        isOptionalStatusFee: !isPrimaryCategory,
+        decisionMode: 'FIXED',
+        sourceTag: rawSource,
+        sourceLabel: formatPartnerFeeSourceLabel(rawSource, 'FIXED'),
+        statusLabel: isPrimaryCategory ? 'Partner Approved' : 'Confirmed',
+        displayText: formatRM(numeric),
+        numericAmount: numeric,
+        optionalResolved: resolved,
+      };
+    }
+
+    // Fallback when approved with 0/null on legacy records
+    if (isPrimaryCategory && rawFee !== null && rawFee !== undefined) {
+      return {
+        category: cat,
+        label: meta.label,
+        shortLabel: meta.shortLabel,
+        pdfRowLabel: meta.pdfRowLabel,
+        isOptionalStatusFee: false,
+        decisionMode: 'FIXED',
+        sourceTag: rawSource,
+        sourceLabel: formatPartnerFeeSourceLabel(rawSource, 'FIXED'),
+        statusLabel: 'Partner Approved',
+        displayText: formatRM(rawFee),
+        numericAmount: Math.max(0, rawFee),
+      };
+    }
+
+    const fallbackNa = resolveOptionalFeeDisplay(0, 'N_A');
+    return {
+      category: cat,
+      label: meta.label,
+      shortLabel: meta.shortLabel,
+      pdfRowLabel: meta.pdfRowLabel,
+      isOptionalStatusFee: !isPrimaryCategory,
+      decisionMode: 'N_A',
+      sourceTag: undefined,
+      sourceLabel: 'Not Applicable',
+      statusLabel: 'Not Applicable',
+      displayText: 'N/A',
+      numericAmount: 0,
+      optionalResolved: fallbackNa,
+    };
+  };
+
+  const items: ConfirmedFeeLineItem[] = orderedCategories.map((cat) => {
+    if (cat === 'AUDIT_FEE') {
+      return resolveUnifiedCategory(
+        cat,
+        engagement.approvals.decided_cy_audit_fee,
+        engagement.approvals.decided_cy_audit_status,
+        engagement.approvals.decided_cy_audit_range_min,
+        engagement.approvals.decided_cy_audit_range_max,
+        engagement.approvals.decided_cy_audit_source,
+        true
+      );
+    }
+
+    if (cat === 'COMPILATION_FEE') {
+      const compStatus =
+        engagement.approvals.decided_cy_compilation_status ??
+        (!hasAudit ? engagement.approvals.decided_cy_audit_status : undefined);
+      const compRangeMin =
+        engagement.approvals.decided_cy_compilation_range_min ??
+        (!hasAudit ? engagement.approvals.decided_cy_audit_range_min : undefined);
+      const compRangeMax =
+        engagement.approvals.decided_cy_compilation_range_max ??
+        (!hasAudit ? engagement.approvals.decided_cy_audit_range_max : undefined);
+      const compSource =
+        engagement.approvals.decided_cy_compilation_source ??
+        (!hasAudit ? engagement.approvals.decided_cy_audit_source : undefined);
+      const rawComp =
+        engagement.approvals.decided_cy_compilation_fee !== undefined &&
+        engagement.approvals.decided_cy_compilation_fee !== null
+          ? engagement.approvals.decided_cy_compilation_fee
+          : !hasAudit
+          ? engagement.approvals.decided_cy_audit_fee
+          : null;
+      return resolveUnifiedCategory(
+        cat,
+        rawComp,
+        compStatus,
+        compRangeMin,
+        compRangeMax,
+        compSource,
+        true
+      );
+    }
+
+    if (cat === 'MBRS_CONVERSION_FEE') {
+      return resolveUnifiedCategory(
+        cat,
+        engagement.approvals.decided_mbrs_fee,
+        engagement.approvals.decided_mbrs_status,
+        engagement.approvals.decided_mbrs_range_min,
+        engagement.approvals.decided_mbrs_range_max,
+        engagement.approvals.decided_mbrs_source,
+        false
+      );
+    }
+
+    if (cat === 'TAX_FEE') {
+      return resolveUnifiedCategory(
+        cat,
+        engagement.approvals.decided_tax_fee,
+        engagement.approvals.decided_tax_status,
+        engagement.approvals.decided_tax_range_min,
+        engagement.approvals.decided_tax_range_max,
+        engagement.approvals.decided_tax_source,
+        false
+      );
+    }
+
+    return resolveUnifiedCategory(
+      cat,
+      engagement.approvals.decided_mitrs_fee,
+      engagement.approvals.decided_mitrs_status,
+      engagement.approvals.decided_mitrs_range_min,
+      engagement.approvals.decided_mitrs_range_max,
+      engagement.approvals.decided_mitrs_source,
+      false
+    );
+  });
+
+  // Fallback if Accounts/Finance engagement has no categories selected yet
+  if (items.length === 0 && !hasAudit && !hasCompilation) {
+    const resolvedFallback = resolveUnifiedCategory(
+      'AUDIT_FEE',
+      engagement.approvals.decided_cy_audit_fee,
+      engagement.approvals.decided_cy_audit_status,
+      engagement.approvals.decided_cy_audit_range_min,
+      engagement.approvals.decided_cy_audit_range_max,
+      engagement.approvals.decided_cy_audit_source,
+      true
+    );
+    items.push({
+      ...resolvedFallback,
+      label: 'Current Year Engagement Fee',
+      shortLabel: 'Confirmed CY Fee',
+      pdfRowLabel: 'Confirmed Current Year Fee (RM)',
+    });
+  }
+
+  const totalConfirmed = items.reduce((sum, item) => sum + item.numericAmount, 0);
+  const rangeItems = items.filter((item) => item.decisionMode === 'RANGE');
+  const hasRangeFees = rangeItems.length > 0;
+  const hasDeferredFees = items.some((item) => item.decisionMode === 'TO_BE_DECIDED');
+  const totalRangeMin = rangeItems.reduce((sum, item) => sum + (item.rangeMin ?? 0), 0);
+  const totalRangeMax = rangeItems.reduce((sum, item) => sum + (item.rangeMax ?? 0), 0);
+
+  let totalConfirmedDisplay = 'Pending';
+  if (isApproved) {
+    if (totalConfirmed > 0 && hasRangeFees) {
+      totalConfirmedDisplay = `${formatRM(totalConfirmed)} + Range`;
+    } else if (totalConfirmed > 0) {
+      totalConfirmedDisplay = formatRM(totalConfirmed);
+    } else if (hasRangeFees) {
+      totalConfirmedDisplay = `${formatRM(totalRangeMin)} ~ ${formatRM(totalRangeMax)}`;
+    } else if (hasDeferredFees) {
+      totalConfirmedDisplay = 'To be decided later';
+    } else {
+      totalConfirmedDisplay = formatRM(0);
+    }
+  }
+
+  return {
+    isApproved,
+    selectedCategories: orderedCategories,
+    items,
+    totalConfirmed,
+    hasRangeFees,
+    hasDeferredFees,
+    totalRangeMin,
+    totalRangeMax,
+    totalConfirmedDisplay,
+  };
+}
+
+export type QuotationFeeKey = 'audit' | 'compilation' | 'mbrs' | 'tax' | 'mitrs';
+
+export interface QuotationRowItem {
+  key: QuotationFeeKey;
+  label: string;
+  tableLabel: string;
+  shortLabel: string;
+  isRange: boolean;
+  fixedAmount: number;
+  rangeMin: number;
+  rangeMax: number;
+  displayText: string;
+}
+
+export function isQuotationRowRange(
+  quotation: AuditEngagement['quotation'],
+  key: QuotationFeeKey
+): boolean {
+  const legacyRange = quotation.quotation_type === 'GENERAL_RANGE';
+  switch (key) {
+    case 'audit':
+      if (typeof quotation.audit_is_range === 'boolean') return quotation.audit_is_range;
+      return legacyRange && (quotation.range_audit_min > 0 || quotation.range_audit_max > 0);
+    case 'compilation':
+      if (typeof quotation.compilation_is_range === 'boolean') return quotation.compilation_is_range;
+      return (
+        legacyRange &&
+        ((quotation.range_compilation_min || 0) > 0 || (quotation.range_compilation_max || 0) > 0)
+      );
+    case 'mbrs':
+      if (typeof quotation.mbrs_is_range === 'boolean') return quotation.mbrs_is_range;
+      return (
+        legacyRange &&
+        ((quotation.range_mbrs_min || 0) > 0 || (quotation.range_mbrs_max || 0) > 0)
+      );
+    case 'tax':
+      if (typeof quotation.tax_is_range === 'boolean') return quotation.tax_is_range;
+      return legacyRange && (quotation.range_tax_min > 0 || quotation.range_tax_max > 0);
+    case 'mitrs':
+      if (typeof quotation.mitrs_is_range === 'boolean') return quotation.mitrs_is_range;
+      return (
+        legacyRange &&
+        ((quotation.range_mitrs_min || 0) > 0 || (quotation.range_mitrs_max || 0) > 0)
+      );
+  }
+}
+
+export function getQuotationRowBreakdown(
+  quotation: AuditEngagement['quotation']
+): QuotationRowItem[] {
+  const rows: Array<{
+    key: QuotationFeeKey;
+    label: string;
+    tableLabel: string;
+    shortLabel: string;
+    fixedAmount: number;
+    rangeMin: number;
+    rangeMax: number;
+  }> = [
+    {
+      key: 'audit',
+      label: 'Quoted Audit Fee',
+      tableLabel: 'Quoted Audit Fee (RM)',
+      shortLabel: 'Audit',
+      fixedAmount: Math.max(0, Number(quotation.fixed_audit_fee) || 0),
+      rangeMin: Math.max(0, Number(quotation.range_audit_min) || 0),
+      rangeMax: Math.max(0, Number(quotation.range_audit_max) || 0),
+    },
+    {
+      key: 'compilation',
+      label: 'Quoted Compilation Fee',
+      tableLabel: 'Quoted Compilation Fee (RM)',
+      shortLabel: 'Compilation',
+      fixedAmount: Math.max(0, Number(quotation.fixed_compilation_fee) || 0),
+      rangeMin: Math.max(0, Number(quotation.range_compilation_min) || 0),
+      rangeMax: Math.max(0, Number(quotation.range_compilation_max) || 0),
+    },
+    {
+      key: 'mbrs',
+      label: 'Quoted MBRS Conversion Fee',
+      tableLabel: 'Quoted MBRS Conversion Fee (RM)',
+      shortLabel: 'MBRS Conversion',
+      fixedAmount: Math.max(0, Number(quotation.fixed_mbrs_fee) || 0),
+      rangeMin: Math.max(0, Number(quotation.range_mbrs_min) || 0),
+      rangeMax: Math.max(0, Number(quotation.range_mbrs_max) || 0),
+    },
+    {
+      key: 'tax',
+      label: 'Quoted Tax Fee',
+      tableLabel: 'Quoted Tax Fee (RM)',
+      shortLabel: 'Tax',
+      fixedAmount: Math.max(0, Number(quotation.fixed_tax_fee) || 0),
+      rangeMin: Math.max(0, Number(quotation.range_tax_min) || 0),
+      rangeMax: Math.max(0, Number(quotation.range_tax_max) || 0),
+    },
+    {
+      key: 'mitrs',
+      label: 'Quoted MITRS Submission Fee',
+      tableLabel: 'Quoted MITRS Submission Fee (RM)',
+      shortLabel: 'MITRS Submission',
+      fixedAmount: Math.max(0, Number(quotation.fixed_mitrs_fee) || 0),
+      rangeMin: Math.max(0, Number(quotation.range_mitrs_min) || 0),
+      rangeMax: Math.max(0, Number(quotation.range_mitrs_max) || 0),
+    },
+  ];
+
+  return rows.map((row) => {
+    const isRange = isQuotationRowRange(quotation, row.key);
+    const displayText = isRange
+      ? row.rangeMin > 0 || row.rangeMax > 0
+        ? `${formatRM(row.rangeMin)} ~ ${formatRM(row.rangeMax)}`
+        : 'N/A'
+      : row.fixedAmount > 0
+      ? formatRM(row.fixedAmount)
+      : 'N/A';
+    return {
+      ...row,
+      isRange,
+      displayText,
+    };
+  });
+}
+
+export interface StandardizedFeeRowItem {
+  key: QuotationFeeKey;
+  label: string;
+  tableLabel: string;
+  shortLabel: string;
+  amount: number;
+  isNa: boolean;
+  displayText: string;
+}
+
+export function getPriorFeesRowBreakdown(
+  priorFees: AuditEngagement['prior_fees']
+): StandardizedFeeRowItem[] {
+  const isNewCo = Boolean(priorFees.newly_incorporated);
+  const rows: Array<{
+    key: QuotationFeeKey;
+    label: string;
+    tableLabel: string;
+    shortLabel: string;
+    amount: number;
+    isNa: boolean;
+    naLabel?: string;
+  }> = [
+    {
+      key: 'audit',
+      label: 'Last Year Audit Fee',
+      tableLabel: 'Last Year Audit Fee (RM)',
+      shortLabel: 'Audit',
+      amount: isNewCo ? 0 : Math.max(0, Number(priorFees.py_audit_fee) || 0),
+      isNa: isNewCo,
+    },
+    {
+      key: 'compilation',
+      label: 'Last Year Compilation Fee',
+      tableLabel: 'Last Year Compilation Fee (RM)',
+      shortLabel: 'Compilation',
+      amount: isNewCo ? 0 : Math.max(0, Number(priorFees.py_compilation_fee) || 0),
+      isNa: isNewCo,
+    },
+    {
+      key: 'mbrs',
+      label: 'Last Year MBRS Conversion Fee',
+      tableLabel: 'Last Year MBRS Conversion Fee (RM)',
+      shortLabel: 'MBRS Conversion',
+      amount: isNewCo ? 0 : Math.max(0, Number(priorFees.py_mbrs_fee) || 0),
+      isNa: isNewCo,
+    },
+    {
+      key: 'tax',
+      label: 'Last Year Tax Fee',
+      tableLabel: 'Last Year Tax Fee (RM)',
+      shortLabel: 'Tax',
+      amount:
+        isNewCo || priorFees.tax_agent_external
+          ? 0
+          : Math.max(0, Number(priorFees.py_tax_fee) || 0),
+      isNa: isNewCo || Boolean(priorFees.tax_agent_external),
+      naLabel: !isNewCo && priorFees.tax_agent_external ? 'Tax Agent Not Us (N/A)' : undefined,
+    },
+    {
+      key: 'mitrs',
+      label: 'Last Year MITRS Submission Fee',
+      tableLabel: 'Last Year MITRS Submission Fee (RM)',
+      shortLabel: 'MITRS Submission',
+      amount:
+        isNewCo || priorFees.tax_agent_external
+          ? 0
+          : Math.max(0, Number(priorFees.py_mitrs_fee) || 0),
+      isNa: isNewCo || Boolean(priorFees.tax_agent_external),
+      naLabel: !isNewCo && priorFees.tax_agent_external ? 'Tax Agent Not Us (N/A)' : undefined,
+    },
+  ];
+
+  return rows.map(({ naLabel, ...row }) => ({
+    ...row,
+    displayText: row.isNa
+      ? naLabel || 'N/A'
+      : row.amount > 0
+      ? formatRM(row.amount)
+      : 'N/A',
+  }));
+}
+
+export function isAccountsDoneByTu(
+  tuFees?: AuditEngagement['tu_confirmed_fees']
+): boolean {
+  if (typeof tuFees?.accounts_done_by_tu === 'boolean') {
+    return tuFees.accounts_done_by_tu;
+  }
+  if (!tuFees) return false;
+  return (
+    (!tuFees.audit_fee_na && (Number(tuFees.audit_fee) || 0) > 0) ||
+    (!tuFees.compilation_fee_na && (Number(tuFees.compilation_fee) || 0) > 0) ||
+    (Number(tuFees.mbrs_fee) || 0) > 0 ||
+    (!tuFees.tax_fee_na && (Number(tuFees.tax_fee) || 0) > 0) ||
+    (Number(tuFees.mitrs_fee) || 0) > 0
+  );
+}
+
+export function getTuConfirmedFeesRowBreakdown(
+  tuFees?: AuditEngagement['tu_confirmed_fees']
+): StandardizedFeeRowItem[] {
+  const rows: Array<{
+    key: QuotationFeeKey;
+    label: string;
+    tableLabel: string;
+    shortLabel: string;
+    amount: number;
+    isNa: boolean;
+  }> = [
+    {
+      key: 'audit',
+      label: 'TU Confirmed Audit Fee',
+      tableLabel: 'TU Confirmed Current Year Audit Fee (RM)',
+      shortLabel: 'Audit',
+      amount: Math.max(0, Number(tuFees?.audit_fee) || 0),
+      isNa: Boolean(tuFees?.audit_fee_na),
+    },
+    {
+      key: 'compilation',
+      label: 'TU Confirmed Compilation Fee',
+      tableLabel: 'TU Confirmed Current Year Compilation Fee (RM)',
+      shortLabel: 'Compilation',
+      amount: Math.max(0, Number(tuFees?.compilation_fee) || 0),
+      isNa: Boolean(tuFees?.compilation_fee_na),
+    },
+    {
+      key: 'mbrs',
+      label: 'TU Confirmed MBRS Conversion Fee',
+      tableLabel: 'TU Confirmed Current Year MBRS Conversion Fee (RM)',
+      shortLabel: 'MBRS Conversion',
+      amount: Math.max(0, Number(tuFees?.mbrs_fee) || 0),
+      isNa: false,
+    },
+    {
+      key: 'tax',
+      label: 'TU Confirmed Tax Fee',
+      tableLabel: 'TU Confirmed Current Year Tax Fee (RM)',
+      shortLabel: 'Tax',
+      amount: Math.max(0, Number(tuFees?.tax_fee) || 0),
+      isNa: Boolean(tuFees?.tax_fee_na),
+    },
+    {
+      key: 'mitrs',
+      label: 'TU Confirmed MITRS Submission Fee',
+      tableLabel: 'TU Confirmed Current Year MITRS Submission Fee (RM)',
+      shortLabel: 'MITRS Submission',
+      amount: Math.max(0, Number(tuFees?.mitrs_fee) || 0),
+      isNa: false,
+    },
+  ];
+
+  return rows.map((row) => ({
+    ...row,
+    displayText: !row.isNa && row.amount > 0 ? formatRM(row.amount) : '—',
+  }));
+}
+
+
+
+
