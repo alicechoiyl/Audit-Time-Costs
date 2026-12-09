@@ -1,5 +1,17 @@
 export type Department = 'AUDIT' | 'ACCOUNTS' | 'FINANCE';
 
+export type EngagementRole =
+  | 'EXECUTOR'
+  | 'FIRST_REVIEWER'
+  | 'SECOND_REVIEWER'
+  | 'FINAL_REVIEWER';
+
+export type AdminSystemRole =
+  | 'LEVEL_1_APPROVER'
+  | 'LEVEL_2_APPROVER'
+  | 'SYSTEM_ADMIN';
+
+// Legacy combined role union retained for server API and audit log compatibility
 export type SystemRole =
   | 'EXECUTOR'
   | 'REVIEWER'
@@ -69,12 +81,15 @@ export interface PartnerFeeDecisionPayload {
   mitrsRangeMax?: number | null;
   mitrsSource?: PartnerFeeSourceTag;
   varianceReason: string;
+  revisionReason?: string;
 }
 
 export interface StaffMember {
   id: string;
   name: string;
   title: string;
+  engagement_roles: EngagementRole[];
+  system_roles: AdminSystemRole[];
   roles: SystemRole[];
   role: SystemRole | null; // primary role for compatibility
   departments: Department[];
@@ -278,11 +293,12 @@ export interface ApproverAmendmentEntry {
   actor_id: string;
   actor_name: string;
   actor_role_label: 'Level 1 Manager' | 'Level 2 Partner' | 'System Admin';
-  stage: 'PENDING_LEVEL_1' | 'PENDING_LEVEL_2';
+  stage: 'PENDING_LEVEL_1' | 'PENDING_LEVEL_2' | 'POST_APPROVAL_REVISION';
   field_label: string;
   old_value: string;
   new_value: string;
   summary: string;
+  revision_reason?: string;
 }
 
 export interface AuditEngagement {
@@ -291,6 +307,8 @@ export interface AuditEngagement {
   status: EngagementStatus;
   created_at: string;
   updated_at: string;
+  lastActivityAt?: string;
+  lastActivityLabel?: string;
   created_by_id: string;
   client_info: {
     file_number?: string;
@@ -311,6 +329,7 @@ export interface AuditEngagement {
     pic_ids: string[];
     first_reviewer_ids: string[];
     second_reviewer_ids: string[];
+    final_reviewer_ids?: string[];
     manager_id?: string;
     manager_name?: string;
     partner_id?: string;
@@ -448,6 +467,10 @@ export interface AuditEngagement {
     decided_mitrs_range_max?: number | null;
     decided_mitrs_source?: PartnerFeeSourceTag;
     fee_variance_reason: string;
+    partner_revised_at?: string;
+    partner_revised_by_id?: string;
+    partner_revised_by_name?: string;
+    partner_revision_reason?: string;
     last_return_note: string;
     last_returned_by: string;
     audit_admin_work_completed: boolean;
@@ -511,6 +534,7 @@ export type AuditActionType =
   | 'LEVEL_1_APPROVED'
   | 'LEVEL_1_RETURNED'
   | 'LEVEL_2_APPROVED'
+  | 'LEVEL_2_FEE_REVISED'
   | 'LEVEL_2_RETURNED'
   | 'APPROVER_AMENDMENTS_SAVED'
   | 'FIRST_EXTENSION'

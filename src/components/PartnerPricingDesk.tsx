@@ -5,11 +5,13 @@ import {
   Calculator,
   CheckCircle2,
   Download,
+  Edit3,
   FileText,
   Lock,
   RotateCcw,
   ShieldAlert,
   Sparkles,
+  Unlock,
   X,
 } from 'lucide-react';
 import {
@@ -60,9 +62,11 @@ interface PartnerPricingDeskProps {
   engagement: AuditEngagement;
   timeEntries: TimeCostEntry[];
   canReview: boolean;
+  canAmendConfirmedFee: boolean;
   isSelfApprovalBlocked: boolean;
   onUpdateAiVerification: (result: AiVerificationResult) => void;
   onApproveLevel2: (payload: PartnerFeeDecisionPayload) => void;
+  onReviseConfirmedFee: (payload: PartnerFeeDecisionPayload, revisionReason: string) => void;
   onReturnLevel2: (returnNote: string) => void;
   onOpenIndependenceModal: () => void;
 }
@@ -71,9 +75,11 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
   engagement,
   timeEntries,
   canReview,
+  canAmendConfirmedFee,
   isSelfApprovalBlocked,
   onUpdateAiVerification,
   onApproveLevel2,
+  onReviseConfirmedFee,
   onReturnLevel2,
   onOpenIndependenceModal,
 }) => {
@@ -151,12 +157,16 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
   const [feeValidationError, setFeeValidationError] = useState<string>('');
   const [reason, setReason] = useState<string>(engagement.approvals.fee_variance_reason || '');
   const [returnNote, setReturnNote] = useState<string>('');
+  const [isRevisingApprovedFee, setIsRevisingApprovedFee] = useState<boolean>(false);
+  const [revisionReason, setRevisionReason] = useState<string>('');
 
   useEffect(() => {
     setFeeInputs(createEmptyFeeInputs());
     setFeeValidationError('');
     setReason(engagement.approvals.fee_variance_reason || '');
     setReturnNote('');
+    setIsRevisingApprovedFee(false);
+    setRevisionReason('');
   }, [engagement.engagement_id, engagement.status]);
 
   const updateFeeInput = (key: PartnerFeeKey, patch: Partial<PartnerFeeInputState>) => {
@@ -315,12 +325,13 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
 
   const approvedPrimaryFallback = approvedAuditChartAmount + approvedCompilationChartAmount;
 
-  const chartPartnerAmount = isAlreadyApproved
-    ? approvedPrimaryFallback
-    : showAuditInput || showCompilationInput
-    ? (showAuditInput ? parsedAudit.chartPreviewNum : 0) +
-      (showCompilationInput ? parsedCompilation.chartPreviewNum : 0)
-    : totalConfirmedPreview;
+  const chartPartnerAmount =
+    isAlreadyApproved && !isRevisingApprovedFee
+      ? approvedPrimaryFallback
+      : showAuditInput || showCompilationInput
+      ? (showAuditInput ? parsedAudit.chartPreviewNum : 0) +
+        (showCompilationInput ? parsedCompilation.chartPreviewNum : 0)
+      : totalConfirmedPreview;
 
   const chartData = [
     { name: 'PY Fee', amount: engagement.prior_fees.py_audit_fee, color: '#303841' },
@@ -821,7 +832,187 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
           const allVisibleValid = visibleFeeEntries.every((entry) => entry.parsed.isValid);
           const hasAnyValidRange = visibleFeeEntries.some((entry) => entry.parsed.isRangeValid);
 
-          const handleFinalizeClick = () => {
+          const buildFeeInputFromSaved = (
+            feeKey: PartnerFeeKey,
+            savedStatus: OptionalFeeStatus | undefined,
+            savedAmount: number | null | undefined,
+            savedRangeMin: number | null | undefined,
+            savedRangeMax: number | null | undefined,
+            savedSource: PartnerFeeSourceTag | undefined
+          ): PartnerFeeInputState => {
+            if (savedStatus === 'TO_BE_DECIDED') {
+              return {
+                mode: 'TO_BE_DECIDED',
+                fixedValue: '',
+                rangeMin: '',
+                rangeMax: '',
+                suggestedSource: null,
+                suggestedIsRange: false,
+              };
+            }
+
+            const mappedSource: SuggestedFeeSource | null =
+              savedSource === 'PY_SUGGESTED'
+                ? 'PART_B'
+                : savedSource === 'QUOTE_SUGGESTED'
+                ? 'PART_C'
+                : savedSource === 'TU_SUGGESTED'
+                ? 'PART_D'
+                : null;
+
+            const availableSuggestions = getSuggestedOptionsForFee(feeKey);
+            const matchedSuggestion = mappedSource
+              ? availableSuggestions.find((s) => s.source === mappedSource) ?? null
+              : null;
+
+            if (matchedSuggestion) {
+              return {
+                mode: 'SUGGESTED',
+                fixedValue: matchedSuggestion.isRange
+                  ? ''
+                  : String(matchedSuggestion.fixedAmount ?? savedAmount ?? ''),
+                rangeMin: matchedSuggestion.isRange
+                  ? String(matchedSuggestion.rangeMin ?? savedRangeMin ?? '')
+                  : '',
+                rangeMax: matchedSuggestion.isRange
+                  ? String(matchedSuggestion.rangeMax ?? savedRangeMax ?? '')
+                  : '',
+                suggestedSource: matchedSuggestion.source,
+                suggestedIsRange: matchedSuggestion.isRange,
+              };
+            }
+
+            if (savedStatus === 'RANGE') {
+              return {
+                mode: 'RANGE',
+                fixedValue: '',
+                rangeMin:
+                  savedRangeMin !== null && savedRangeMin !== undefined
+                    ? String(savedRangeMin)
+                    : '',
+                rangeMax:
+                  savedRangeMax !== null && savedRangeMax !== undefined
+                    ? String(savedRangeMax)
+                    : '',
+                suggestedSource: null,
+                suggestedIsRange: false,
+              };
+            }
+
+            const numericVal = savedAmount ?? 0;
+            return {
+              mode: 'FIXED',
+              fixedValue: numericVal > 0 ? String(numericVal) : '',
+              rangeMin: '',
+              rangeMax: '',
+              suggestedSource: null,
+              suggestedIsRange: false,
+            };
+          };
+
+          const handleStartRevisionMode = () => {
+            const ap = engagement.approvals;
+            setFeeInputs({
+              audit: buildFeeInputFromSaved(
+                'audit',
+                ap.decided_cy_audit_status,
+                ap.decided_cy_audit_fee,
+                ap.decided_cy_audit_range_min,
+                ap.decided_cy_audit_range_max,
+                ap.decided_cy_audit_source
+              ),
+              compilation: buildFeeInputFromSaved(
+                'compilation',
+                ap.decided_cy_compilation_status,
+                ap.decided_cy_compilation_fee,
+                ap.decided_cy_compilation_range_min,
+                ap.decided_cy_compilation_range_max,
+                ap.decided_cy_compilation_source
+              ),
+              mbrs: buildFeeInputFromSaved(
+                'mbrs',
+                ap.decided_mbrs_status,
+                ap.decided_mbrs_fee,
+                ap.decided_mbrs_range_min,
+                ap.decided_mbrs_range_max,
+                ap.decided_mbrs_source
+              ),
+              tax: buildFeeInputFromSaved(
+                'tax',
+                ap.decided_tax_status,
+                ap.decided_tax_fee,
+                ap.decided_tax_range_min,
+                ap.decided_tax_range_max,
+                ap.decided_tax_source
+              ),
+              mitrs: buildFeeInputFromSaved(
+                'mitrs',
+                ap.decided_mitrs_status,
+                ap.decided_mitrs_fee,
+                ap.decided_mitrs_range_min,
+                ap.decided_mitrs_range_max,
+                ap.decided_mitrs_source
+              ),
+            });
+            setReason(ap.fee_variance_reason || '');
+            setRevisionReason('');
+            setFeeValidationError('');
+            setIsRevisingApprovedFee(true);
+          };
+
+          const handleCancelRevisionMode = () => {
+            setIsRevisingApprovedFee(false);
+            setRevisionReason('');
+            setFeeValidationError('');
+            setReason(engagement.approvals.fee_variance_reason || '');
+          };
+
+          const buildDecisionPayload = (): PartnerFeeDecisionPayload => ({
+            cyAuditFee:
+              showAuditInput && parsedAudit.isFixedValid ? parsedAudit.fixedNum : null,
+            cyAuditStatus: toEffectiveStatus(showAuditInput, parsedAudit),
+            cyAuditRangeMin:
+              showAuditInput && parsedAudit.isRangeValid ? parsedAudit.minNum : null,
+            cyAuditRangeMax:
+              showAuditInput && parsedAudit.isRangeValid ? parsedAudit.maxNum : null,
+            cyAuditSource: toSourceTag(showAuditInput, feeInputs.audit, parsedAudit),
+            cyCompilationFee:
+              showCompilationInput && parsedCompilation.isFixedValid
+                ? parsedCompilation.fixedNum
+                : null,
+            cyCompilationStatus: toEffectiveStatus(showCompilationInput, parsedCompilation),
+            cyCompilationRangeMin:
+              showCompilationInput && parsedCompilation.isRangeValid
+                ? parsedCompilation.minNum
+                : null,
+            cyCompilationRangeMax:
+              showCompilationInput && parsedCompilation.isRangeValid
+                ? parsedCompilation.maxNum
+                : null,
+            cyCompilationSource: toSourceTag(
+              showCompilationInput,
+              feeInputs.compilation,
+              parsedCompilation
+            ),
+            mbrsFee: showMbrsInput && parsedMbrs.isFixedValid ? parsedMbrs.fixedNum : 0,
+            mbrsStatus: toEffectiveStatus(showMbrsInput, parsedMbrs),
+            mbrsRangeMin: showMbrsInput && parsedMbrs.isRangeValid ? parsedMbrs.minNum : null,
+            mbrsRangeMax: showMbrsInput && parsedMbrs.isRangeValid ? parsedMbrs.maxNum : null,
+            mbrsSource: toSourceTag(showMbrsInput, feeInputs.mbrs, parsedMbrs),
+            taxFee: showTaxInput && parsedTax.isFixedValid ? parsedTax.fixedNum : 0,
+            taxStatus: toEffectiveStatus(showTaxInput, parsedTax),
+            taxRangeMin: showTaxInput && parsedTax.isRangeValid ? parsedTax.minNum : null,
+            taxRangeMax: showTaxInput && parsedTax.isRangeValid ? parsedTax.maxNum : null,
+            taxSource: toSourceTag(showTaxInput, feeInputs.tax, parsedTax),
+            mitrsFee: showMitrsInput && parsedMitrs.isFixedValid ? parsedMitrs.fixedNum : 0,
+            mitrsStatus: toEffectiveStatus(showMitrsInput, parsedMitrs),
+            mitrsRangeMin: showMitrsInput && parsedMitrs.isRangeValid ? parsedMitrs.minNum : null,
+            mitrsRangeMax: showMitrsInput && parsedMitrs.isRangeValid ? parsedMitrs.maxNum : null,
+            mitrsSource: toSourceTag(showMitrsInput, feeInputs.mitrs, parsedMitrs),
+            varianceReason: reason.trim(),
+          });
+
+          const validateVisibleFees = (): boolean => {
             const invalidRangeLabels = visibleFeeEntries
               .filter((e) => e.parsed.isRangeInverted)
               .map((e) => e.label.replace(/\s*\*$/, ''));
@@ -832,7 +1023,7 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
                   ', '
                 )}.`
               );
-              return;
+              return false;
             }
 
             const incompleteLabels = visibleFeeEntries
@@ -845,54 +1036,34 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
                   ', '
                 )}.`
               );
-              return;
+              return false;
             }
 
+            return true;
+          };
+
+          const handleFinalizeClick = () => {
+            if (!validateVisibleFees()) return;
             setFeeValidationError('');
-            onApproveLevel2({
-              cyAuditFee:
-                showAuditInput && parsedAudit.isFixedValid ? parsedAudit.fixedNum : null,
-              cyAuditStatus: toEffectiveStatus(showAuditInput, parsedAudit),
-              cyAuditRangeMin:
-                showAuditInput && parsedAudit.isRangeValid ? parsedAudit.minNum : null,
-              cyAuditRangeMax:
-                showAuditInput && parsedAudit.isRangeValid ? parsedAudit.maxNum : null,
-              cyAuditSource: toSourceTag(showAuditInput, feeInputs.audit, parsedAudit),
-              cyCompilationFee:
-                showCompilationInput && parsedCompilation.isFixedValid
-                  ? parsedCompilation.fixedNum
-                  : null,
-              cyCompilationStatus: toEffectiveStatus(showCompilationInput, parsedCompilation),
-              cyCompilationRangeMin:
-                showCompilationInput && parsedCompilation.isRangeValid
-                  ? parsedCompilation.minNum
-                  : null,
-              cyCompilationRangeMax:
-                showCompilationInput && parsedCompilation.isRangeValid
-                  ? parsedCompilation.maxNum
-                  : null,
-              cyCompilationSource: toSourceTag(
-                showCompilationInput,
-                feeInputs.compilation,
-                parsedCompilation
-              ),
-              mbrsFee: showMbrsInput && parsedMbrs.isFixedValid ? parsedMbrs.fixedNum : 0,
-              mbrsStatus: toEffectiveStatus(showMbrsInput, parsedMbrs),
-              mbrsRangeMin: showMbrsInput && parsedMbrs.isRangeValid ? parsedMbrs.minNum : null,
-              mbrsRangeMax: showMbrsInput && parsedMbrs.isRangeValid ? parsedMbrs.maxNum : null,
-              mbrsSource: toSourceTag(showMbrsInput, feeInputs.mbrs, parsedMbrs),
-              taxFee: showTaxInput && parsedTax.isFixedValid ? parsedTax.fixedNum : 0,
-              taxStatus: toEffectiveStatus(showTaxInput, parsedTax),
-              taxRangeMin: showTaxInput && parsedTax.isRangeValid ? parsedTax.minNum : null,
-              taxRangeMax: showTaxInput && parsedTax.isRangeValid ? parsedTax.maxNum : null,
-              taxSource: toSourceTag(showTaxInput, feeInputs.tax, parsedTax),
-              mitrsFee: showMitrsInput && parsedMitrs.isFixedValid ? parsedMitrs.fixedNum : 0,
-              mitrsStatus: toEffectiveStatus(showMitrsInput, parsedMitrs),
-              mitrsRangeMin: showMitrsInput && parsedMitrs.isRangeValid ? parsedMitrs.minNum : null,
-              mitrsRangeMax: showMitrsInput && parsedMitrs.isRangeValid ? parsedMitrs.maxNum : null,
-              mitrsSource: toSourceTag(showMitrsInput, feeInputs.mitrs, parsedMitrs),
-              varianceReason: reason.trim(),
-            });
+            onApproveLevel2(buildDecisionPayload());
+          };
+
+          const handleSaveRevisionClick = () => {
+            if (!validateVisibleFees()) return;
+            const trimmedRevisionReason = revisionReason.trim();
+            if (!trimmedRevisionReason) {
+              setFeeValidationError(
+                'Please provide a Fee Revision Reason before saving and re-locking the confirmed fee.'
+              );
+              return;
+            }
+            setFeeValidationError('');
+            onReviseConfirmedFee(
+              { ...buildDecisionPayload(), revisionReason: trimmedRevisionReason },
+              trimmedRevisionReason
+            );
+            setIsRevisingApprovedFee(false);
+            setRevisionReason('');
           };
 
           const approveButtonSuffix = !allVisibleValid
@@ -1479,10 +1650,30 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
                     )}
                   </div>
 
-                  {isAlreadyApproved && (
-                    <span className="inline-flex items-center gap-1 rounded-md border border-[#BBF7D0] bg-[#F0FDF4] px-2.5 py-0.5 text-[11px] font-bold text-[#15803D] whitespace-nowrap">
-                      <Lock className="h-3 w-3 text-[#15803D]" />
-                      Finalized &amp; Locked
+                  {isAlreadyApproved && !isRevisingApprovedFee && (
+                    <>
+                      <span className="inline-flex items-center gap-1 rounded-md border border-[#BBF7D0] bg-[#F0FDF4] px-2.5 py-0.5 text-[11px] font-bold text-[#15803D] whitespace-nowrap">
+                        <Lock className="h-3 w-3 text-[#15803D]" />
+                        Finalized &amp; Locked
+                      </span>
+
+                      {canAmendConfirmedFee && (
+                        <button
+                          type="button"
+                          onClick={handleStartRevisionMode}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-[#FF5722]/55 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-[#FF5722] hover:bg-[#FF5722] hover:text-white transition-colors whitespace-nowrap"
+                        >
+                          <Edit3 className="h-3 w-3" />
+                          Amend Confirmed Fee
+                        </button>
+                      )}
+                    </>
+                  )}
+
+                  {isAlreadyApproved && isRevisingApprovedFee && (
+                    <span className="inline-flex items-center gap-1 rounded-md border border-[#FDE68A] bg-[#FFFBEB] px-2.5 py-0.5 text-[11px] font-bold text-[#B45309] whitespace-nowrap">
+                      <Unlock className="h-3 w-3 text-[#B45309]" />
+                      Revision Mode Unlocked
                     </span>
                   )}
 
@@ -1493,7 +1684,7 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
                 </div>
               </div>
 
-              {isAlreadyApproved ? (
+              {isAlreadyApproved && !isRevisingApprovedFee ? (
                 (() => {
                   const approvedBreakdown = getConfirmedFeeBreakdown(engagement);
                   const approvingPartnerName =
@@ -1503,6 +1694,14 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
                   const approvedDateTimeStr = engagement.approvals.partner_approved_at
                     ? formatDateTimeDisplay(engagement.approvals.partner_approved_at)
                     : '—';
+                  const hasRevision = Boolean(engagement.approvals.partner_revised_at);
+                  const revisingPartnerName =
+                    engagement.approvals.partner_revised_by_name || approvingPartnerName;
+                  const revisedDateTimeStr = engagement.approvals.partner_revised_at
+                    ? formatDateTimeDisplay(engagement.approvals.partner_revised_at)
+                    : '';
+                  const latestRevisionReason =
+                    engagement.approvals.partner_revision_reason?.trim() || '';
                   const savedRationale = engagement.approvals.fee_variance_reason?.trim() || '';
 
                   const lockedCardColsClass =
@@ -1590,12 +1789,30 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
                       </div>
 
                       <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#BBF7D0] bg-[#F0FDF4] px-4 py-2.5 text-xs">
-                        <div className="inline-flex items-center gap-2 text-[#15803D]">
-                          <CheckCircle2 className="h-4 w-4 text-[#15803D] shrink-0" />
-                          <span>
-                            Approved by <strong className="font-bold">{approvingPartnerName}</strong>{' '}
-                            on <strong className="font-mono font-semibold">{approvedDateTimeStr}</strong>
-                          </span>
+                        <div className="space-y-0.5">
+                          <div className="inline-flex items-center gap-2 text-[#15803D]">
+                            <CheckCircle2 className="h-4 w-4 text-[#15803D] shrink-0" />
+                            {hasRevision ? (
+                              <span>
+                                Revised by <strong className="font-bold">{revisingPartnerName}</strong>{' '}
+                                on <strong className="font-mono font-semibold">{revisedDateTimeStr}</strong>
+                                <span className="ml-1.5 text-[11px] text-[#15803D]/80">
+                                  (Initially approved {approvedDateTimeStr})
+                                </span>
+                              </span>
+                            ) : (
+                              <span>
+                                Approved by <strong className="font-bold">{approvingPartnerName}</strong>{' '}
+                                on <strong className="font-mono font-semibold">{approvedDateTimeStr}</strong>
+                              </span>
+                            )}
+                          </div>
+                          {hasRevision && latestRevisionReason && (
+                            <p className="pl-6 text-[11px] text-[#1E293B]">
+                              <span className="font-semibold text-[#15803D]">Latest Revision Reason:</span>{' '}
+                              {latestRevisionReason}
+                            </p>
+                          )}
                         </div>
                         <div className="inline-flex items-center gap-1.5 rounded border border-[#FF5722]/35 bg-[#FFF5F2] px-3 py-1">
                           <span className="font-semibold text-[#303841]">
@@ -1611,6 +1828,15 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
                 })()
               ) : (
                 <div className="p-5 space-y-4">
+                  {isRevisingApprovedFee && (
+                    <div className="flex items-start gap-2 rounded-md border border-[#FDE68A] bg-[#FFFBEB] px-3.5 py-2.5 text-xs text-[#B45309]">
+                      <Unlock className="h-4 w-4 text-[#B45309] shrink-0 mt-0.5" />
+                      <span>
+                        <strong>In-Place Partner Fee Revision:</strong> Parts A–D remain locked. Update the confirmed fee(s) below and enter a mandatory revision reason to re-lock and log the audit trail.
+                      </span>
+                    </div>
+                  )}
+
                   <div className={`grid gap-4 ${gridColsClass}`}>
                     {visibleFeeEntries.map((entry) =>
                       renderStandardFeeCard({
@@ -1638,41 +1864,81 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
                       value={reason}
                       onChange={(e) => setReason(e.target.value)}
                       placeholder="Document justification vs RPG 7 benchmark or PY fee..."
-                      className="mt-1 w-full rounded-md border border-[#E2DDD5] bg-white px-3 py-2 text-xs text-[#1E293B] placeholder:text-[#94A3B8] focus:border-[#76ABAE] focus:outline-none"
+                      className="mt-1 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-xs text-[#1E293B] placeholder:text-[#94A3B8] focus:border-[#76ABAE] focus:outline-none"
                     />
                   </div>
 
-                  <div className="flex flex-wrap items-end justify-between gap-4 border-t border-[#E2DDD5] pt-4">
-                    <div className="flex-1 min-w-[240px] flex items-center gap-2">
-                      <input
-                        type="text"
-                        value={returnNote}
-                        onChange={(e) => setReturnNote(e.target.value)}
-                        placeholder="Optional reason if returning to Executor..."
-                        className="flex-1 rounded-md border border-[#E2DDD5] bg-white px-3 py-2 text-xs text-[#1E293B] placeholder:text-[#94A3B8] focus:border-[#76ABAE] focus:outline-none"
-                      />
+                  {isRevisingApprovedFee ? (
+                    <div className="space-y-3 border-t border-[#E2DDD5] pt-4">
+                      <div>
+                        <label className="block text-xs font-semibold text-[#303841]">
+                          Fee Revision Reason <span className="text-[#FF5722]">*</span>
+                        </label>
+                        <input
+                          type="text"
+                          value={revisionReason}
+                          onChange={(e) => {
+                            setRevisionReason(e.target.value);
+                            if (feeValidationError) setFeeValidationError('');
+                          }}
+                          placeholder="e.g., Client negotiation / Finalized deferred fee"
+                          className="mt-1 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-xs text-[#1E293B] placeholder:text-[#94A3B8] focus:border-[#FF5722] focus:outline-none"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-end gap-2.5">
+                        <button
+                          type="button"
+                          onClick={handleCancelRevisionMode}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-[#CBD5E1] bg-white px-4 py-2 text-xs font-semibold text-[#303841] hover:bg-[#F8F6F2] whitespace-nowrap"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!allVisibleValid || !revisionReason.trim()}
+                          onClick={handleSaveRevisionClick}
+                          className="inline-flex items-center gap-1.5 rounded-md bg-[#FF5722] px-5 py-2 text-xs font-semibold text-white hover:bg-[#e64a19] disabled:opacity-45 whitespace-nowrap"
+                        >
+                          <Lock className="h-3.5 w-3.5" />
+                          Save &amp; Re-Lock Fee
+                          {approveButtonSuffix}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-end justify-between gap-4 border-t border-[#E2DDD5] pt-4">
+                      <div className="flex-1 min-w-[240px] flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={returnNote}
+                          onChange={(e) => setReturnNote(e.target.value)}
+                          placeholder="Optional reason if returning to Executor..."
+                          className="flex-1 rounded-md border border-[#E2DDD5] bg-white px-3 py-2 text-xs text-[#1E293B] placeholder:text-[#94A3B8] focus:border-[#76ABAE] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={!returnNote.trim()}
+                          onClick={() => onReturnLevel2(returnNote.trim())}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-[#303841]/30 bg-white px-3.5 py-2 text-xs font-semibold text-[#303841] hover:bg-[#EFE8DD] disabled:opacity-45 whitespace-nowrap"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5 text-[#FF5722]" />
+                          Return to Submitter
+                        </button>
+                      </div>
+
                       <button
                         type="button"
-                        disabled={!returnNote.trim()}
-                        onClick={() => onReturnLevel2(returnNote.trim())}
-                        className="inline-flex items-center gap-1.5 rounded-md border border-[#303841]/30 bg-white px-3.5 py-2 text-xs font-semibold text-[#303841] hover:bg-[#EFE8DD] disabled:opacity-45 whitespace-nowrap"
+                        disabled={!allVisibleValid}
+                        onClick={handleFinalizeClick}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-[#FF5722] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#e64a19] disabled:opacity-45 whitespace-nowrap"
                       >
-                        <RotateCcw className="h-3.5 w-3.5 text-[#FF5722]" />
-                        Return to Submitter
+                        <CheckCircle2 className="h-4 w-4" />
+                        Approve Level 2 &amp; Finalize Fee
+                        {approveButtonSuffix}
                       </button>
                     </div>
-
-                    <button
-                      type="button"
-                      disabled={!allVisibleValid}
-                      onClick={handleFinalizeClick}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-[#FF5722] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#e64a19] disabled:opacity-45 whitespace-nowrap"
-                    >
-                      <CheckCircle2 className="h-4 w-4" />
-                      Approve Level 2 &amp; Finalize Fee
-                      {approveButtonSuffix}
-                    </button>
-                  </div>
+                  )}
                 </div>
               )}
             </div>

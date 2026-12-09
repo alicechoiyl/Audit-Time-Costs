@@ -771,6 +771,85 @@ export function formatDateTimeDisplay(isoDateTime: string): string {
   });
 }
 
+function inferFallbackActivityLabel(eng: AuditEngagement): string {
+  switch (eng.status) {
+    case 'APPROVED_COMPLETED':
+      return eng.approvals?.partner_revised_at ? 'Fee Amended' : 'L2 Approved';
+    case 'PENDING_LEVEL_2':
+      return eng.approvals?.manager_approved ? 'L1 Approved' : 'Submitted';
+    case 'PENDING_LEVEL_1':
+      return 'Submitted';
+    case 'RETURNED_BY_LEVEL_1':
+    case 'RETURNED_BY_LEVEL_2':
+      return 'Returned';
+    case 'DRAFT':
+    default:
+      return eng.updated_at && eng.updated_at !== eng.created_at ? 'Draft Saved' : 'Created';
+  }
+}
+
+export function resolveEngagementLastActivity(eng: AuditEngagement): {
+  timestamp: string;
+  label: string;
+} {
+  if (eng.lastActivityAt && !Number.isNaN(Date.parse(eng.lastActivityAt))) {
+    return {
+      timestamp: eng.lastActivityAt,
+      label: eng.lastActivityLabel || inferFallbackActivityLabel(eng),
+    };
+  }
+
+  const candidates: { timestamp: string; epoch: number; label: string; priority: number }[] = [];
+  const pushCandidate = (ts: string | undefined, label: string, priority: number) => {
+    if (!ts) return;
+    const epoch = Date.parse(ts);
+    if (!Number.isNaN(epoch)) {
+      candidates.push({ timestamp: ts, epoch, label, priority });
+    }
+  };
+
+  if (Array.isArray(eng.amendment_history)) {
+    for (const entry of eng.amendment_history) {
+      pushCandidate(
+        entry.timestamp,
+        entry.stage === 'POST_APPROVAL_REVISION' ? 'Fee Amended' : 'Field Amended',
+        6
+      );
+    }
+  }
+  pushCandidate(eng.approvals?.partner_revised_at, 'Fee Amended', 6);
+  pushCandidate(eng.approvals?.partner_approved_at, 'L2 Approved', 5);
+  pushCandidate(eng.approvals?.manager_approved_at, 'L1 Approved', 4);
+  pushCandidate(eng.approvals?.submitted_at, 'Submitted', 3);
+  pushCandidate(eng.approvals?.audit_admin_completed_at, 'Work Completed', 3);
+  if (eng.updated_at && eng.updated_at !== eng.created_at) {
+    const updatedLabel =
+      eng.status === 'RETURNED_BY_LEVEL_1' || eng.status === 'RETURNED_BY_LEVEL_2'
+        ? 'Returned'
+        : eng.status === 'DRAFT'
+        ? 'Draft Saved'
+        : 'Details Updated';
+    pushCandidate(eng.updated_at, updatedLabel, 2);
+  }
+  pushCandidate(eng.created_at, 'Created', 1);
+
+  if (candidates.length === 0) {
+    return { timestamp: '', label: 'Created' };
+  }
+
+  candidates.sort((a, b) => b.epoch - a.epoch || b.priority - a.priority);
+  return {
+    timestamp: candidates[0].timestamp,
+    label: candidates[0].label,
+  };
+}
+
+export function getEngagementActivityEpoch(eng: AuditEngagement): number {
+  const { timestamp } = resolveEngagementLastActivity(eng);
+  const parsed = timestamp ? Date.parse(timestamp) : NaN;
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
 export function getRangePositionLabel(
   rpg7Fee: number,
   minFee: number,
@@ -859,9 +938,24 @@ export function extractFyeYear(fyeDate?: string): string {
 }
 
 /**
+ * Strips any 'AUD-' prefix, trailing '-YYYY' year suffix (if a full reference is pasted),
+ * and all non-numeric characters so Audit File Numbers store digits only (e.g. '1088', '673').
+ */
+export function sanitizeAuditFileNumber(raw: string | undefined | null): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  // Handle pasting a full reference like 'AUD-1088-2026' or 'AUD-1088/2026'
+  const fullRefMatch = trimmed.match(/^AUD[-/\s]+(\d+)[-/\s]+\d{4}$/i);
+  if (fullRefMatch) return fullRefMatch[1];
+  return trimmed.replace(/^AUD[-/\s]*/i, '').replace(/\D+/g, '');
+}
+
+/**
  * Returns the display/document Job Reference Number:
- * - For Audit department: dynamically combines [File Number]/[FYE Year] (e.g. 'AUD-1042/2026').
- * - For Accounts & Finance departments: retains the standard auto-generated engagement ID (e.g. 'ACC-2026-003', 'FIN-2026-004').
+ * - For Audit department: dynamically formats as AUD-[FileNumber]-[Year]
+ *   (e.g. 'AUD-1088-2026', or 'AUD-____-2026' while File Number is blank).
+ *   Year is derived from FYE Date, defaulting to the current year until FYE is selected.
+ * - For Accounts & Finance departments: retains the standard auto-generated engagement ID (e.g. 'ACC-2026-201', 'FIN-2026-301').
  */
 export function getEngagementJobReference(
   engagement: Pick<AuditEngagement, 'engagement_id' | 'department' | 'client_info'>
@@ -870,24 +964,19 @@ export function getEngagementJobReference(
     return engagement.engagement_id;
   }
 
-  const fileNo = engagement.client_info.file_number?.trim() || '';
-  const fyeYear = extractFyeYear(engagement.client_info.fye_date);
+  const fileDigits = sanitizeAuditFileNumber(engagement.client_info.file_number);
+  const fyeYear =
+    extractFyeYear(engagement.client_info.fye_date) || String(new Date().getFullYear());
 
-  if (fileNo && fyeYear) {
-    return `${fileNo}/${fyeYear}`;
+  if (fileDigits) {
+    return `AUD-${fileDigits}-${fyeYear}`;
   }
-  if (fileNo) {
-    return `${fileNo}/YYYY`;
-  }
-  if (fyeYear) {
-    return `Pending File No./${fyeYear}`;
-  }
-  return 'Pending File No.';
+  return `AUD-____-${fyeYear}`;
 }
 
 /**
  * Returns a filesystem-safe reference prefix for PDF / .docx export filenames
- * (e.g. 'AUD-1042/2026' -> 'AUD-1042_2026').
+ * (e.g. 'AUD-1088-2026').
  */
 export function getSafeReferenceFilenamePart(
   engagement: Pick<AuditEngagement, 'engagement_id' | 'department' | 'client_info'>
@@ -895,9 +984,10 @@ export function getSafeReferenceFilenamePart(
   if (engagement.department !== 'AUDIT') {
     return engagement.engagement_id.replace(/[^a-zA-Z0-9-]+/g, '_');
   }
-  const fileNo = engagement.client_info.file_number?.trim() || '';
-  const fyeYear = extractFyeYear(engagement.client_info.fye_date);
-  const raw = fileNo && fyeYear ? `${fileNo}_${fyeYear}` : fileNo || engagement.engagement_id;
+  const fileDigits = sanitizeAuditFileNumber(engagement.client_info.file_number);
+  const fyeYear =
+    extractFyeYear(engagement.client_info.fye_date) || String(new Date().getFullYear());
+  const raw = fileDigits ? `AUD-${fileDigits}-${fyeYear}` : engagement.engagement_id;
   return raw.replace(/[^a-zA-Z0-9-]+/g, '_').replace(/^_+|_+$/g, '') || engagement.engagement_id;
 }
 

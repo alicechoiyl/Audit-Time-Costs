@@ -7,7 +7,6 @@ import {
   ACTING_CAPACITY_RATES,
   formatDateDisplay,
   formatRM,
-  getCompanyAddressLines,
   getPriorFeesRowBreakdown,
   getQuotationRowBreakdown,
   getSelectedTargetFeeCategories,
@@ -16,6 +15,25 @@ import {
   isAccountsDoneByTu,
 } from './rpg7';
 import { hasRole } from './permissions';
+
+export const LETTER_METADATA_FIELD_LABELS = new Set<string>([
+  'Company Registration Number',
+  'Year Started Handling Audit',
+  'Address Line 1',
+  'Address Line 2',
+  'Address Line 3',
+  'Address Line 4',
+]);
+
+/**
+ * Returns only material engagement/fee amendments, excluding letter-preparation
+ * client particulars (Registration No., Year Started Handling Audit, Address Lines 1-4).
+ */
+export function getMaterialAmendments(
+  entries: ApproverAmendmentEntry[] | undefined | null
+): ApproverAmendmentEntry[] {
+  return (entries || []).filter((e) => !LETTER_METADATA_FIELD_LABELS.has(e.field_label));
+}
 
 function formatTimestampLabel(iso: string): string {
   try {
@@ -121,25 +139,9 @@ export function computeApproverAmendments(
     getTargetFeeCategoriesLabel(getSelectedTargetFeeCategories(after))
   );
 
-  if (before.department === 'AUDIT' || after.department === 'AUDIT') {
-    pushDiff(
-      'Company Registration Number',
-      formatTextValue(before.client_info.registration_no),
-      formatTextValue(after.client_info.registration_no)
-    );
-    pushDiff(
-      'Year Started Handling Audit',
-      formatTextValue(before.client_info.audit_start_year),
-      formatTextValue(after.client_info.audit_start_year)
-    );
-    const beforeAddr = getCompanyAddressLines(before.client_info);
-    const afterAddr = getCompanyAddressLines(after.client_info);
-    (['Address Line 1', 'Address Line 2', 'Address Line 3', 'Address Line 4'] as const).forEach(
-      (label, idx) => {
-        pushDiff(label, formatTextValue(beforeAddr[idx]), formatTextValue(afterAddr[idx]));
-      }
-    );
-  }
+  // Note: Letter-preparation client particulars (Company Registration Number,
+  // Year Started Handling Audit, and Address Lines 1–4) are intentionally excluded
+  // from material fee/budget amendments so they can be updated freely at any stage.
 
   // 02. Part A — Comparative Financial Figures
   pushDiff(
@@ -247,23 +249,44 @@ export function computeApproverAmendments(
     );
   }
 
-  // 03. Engagement Team, 26-Section Time Budget & Milestones (Audit Only)
+  // 03. Engagement Team (All Departments: Audit, Accounts, Finance)
+  pushDiff(
+    'Executor(s)',
+    resolveStaffNames(before.team_assignment.pic_ids, roster),
+    resolveStaffNames(after.team_assignment.pic_ids, roster)
+  );
+  pushDiff(
+    '1st Reviewer (Supervisor)',
+    resolveStaffNames(before.team_assignment.first_reviewer_ids, roster),
+    resolveStaffNames(after.team_assignment.first_reviewer_ids, roster)
+  );
+  pushDiff(
+    '2nd Reviewer (Manager)',
+    resolveStaffNames(before.team_assignment.second_reviewer_ids, roster),
+    resolveStaffNames(after.team_assignment.second_reviewer_ids, roster)
+  );
+  pushDiff(
+    'Final Reviewer (Partner)',
+    resolveStaffNames(
+      before.team_assignment.final_reviewer_ids?.length
+        ? before.team_assignment.final_reviewer_ids
+        : before.team_assignment.partner_id
+        ? [before.team_assignment.partner_id]
+        : [],
+      roster
+    ),
+    resolveStaffNames(
+      after.team_assignment.final_reviewer_ids?.length
+        ? after.team_assignment.final_reviewer_ids
+        : after.team_assignment.partner_id
+        ? [after.team_assignment.partner_id]
+        : [],
+      roster
+    )
+  );
+
+  // 04. 26-Section Time Budget & Milestones (Audit Only)
   if (before.department === 'AUDIT' || after.department === 'AUDIT') {
-    pushDiff(
-      'Job PIC(s)',
-      resolveStaffNames(before.team_assignment.pic_ids, roster),
-      resolveStaffNames(after.team_assignment.pic_ids, roster)
-    );
-    pushDiff(
-      '1st Reviewer(s)',
-      resolveStaffNames(before.team_assignment.first_reviewer_ids, roster),
-      resolveStaffNames(after.team_assignment.first_reviewer_ids, roster)
-    );
-    pushDiff(
-      '2nd Reviewer(s)',
-      resolveStaffNames(before.team_assignment.second_reviewer_ids, roster),
-      resolveStaffNames(after.team_assignment.second_reviewer_ids, roster)
-    );
 
     const beforeSectionsMap = new Map(
       before.time_budget.sections.map((s) => [s.section_code, s])

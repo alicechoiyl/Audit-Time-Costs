@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { EyeOff, Lock, Plus, Search } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { FileEdit, Lock, Plus, Search } from 'lucide-react';
 import type {
   AuditEngagement,
   Department,
@@ -9,17 +9,20 @@ import type {
 import {
   calculateRpg7Summary,
   formatDateDisplay,
+  formatDateTimeDisplay,
   formatRM,
   getConfirmedFeeBreakdown,
   getDepartmentFirmEntity,
   getDepartmentLabel,
+  getEngagementActivityEpoch,
   getEngagementJobReference,
   getStatusLabel,
+  resolveEngagementLastActivity,
 } from '../utils/rpg7';
 import {
   canUserCreateEngagement,
-  countLockedOrHiddenEngagements,
   evaluateEngagementAccess,
+  hasSystemRole,
 } from '../utils/permissions';
 
 interface EngagementListProps {
@@ -48,27 +51,46 @@ export const EngagementList: React.FC<EngagementListProps> = ({
   const [search, setSearch] = useState('');
   const [deptFilter, setDeptFilter] = useState<'ALL' | Department>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | EngagementStatus>('ALL');
-  const [newDept, setNewDept] = useState<Department>(
-    currentUser.departments?.[0] || 'AUDIT'
-  );
+  const creatableDepartments: Department[] = useMemo(() => {
+    if (hasSystemRole(currentUser, 'SYSTEM_ADMIN')) {
+      return ['AUDIT', 'ACCOUNTS', 'FINANCE'];
+    }
+    const userDepts = Array.isArray(currentUser.departments) && currentUser.departments.length > 0
+      ? currentUser.departments
+      : (['AUDIT'] as Department[]);
+    return userDepts;
+  }, [currentUser]);
+
+  const [newDept, setNewDept] = useState<Department>(creatableDepartments[0] || 'AUDIT');
+
+  useEffect(() => {
+    if (!creatableDepartments.includes(newDept)) {
+      setNewDept(creatableDepartments[0] || 'AUDIT');
+    }
+  }, [creatableDepartments, newDept]);
 
   const canCreate = canUserCreateEngagement(currentUser);
-  const hiddenCount = countLockedOrHiddenEngagements(currentUser, engagements);
 
   const visible = useMemo(() => {
-    return engagements.filter((eng) => {
-      if (!evaluateEngagementAccess(currentUser, eng).canView) return false;
-      if (deptFilter !== 'ALL' && eng.department !== deptFilter) return false;
-      if (statusFilter !== 'ALL' && eng.status !== statusFilter) return false;
-      if (search.trim()) {
-        const q = search.trim().toLowerCase();
-        const matchName = eng.client_info.client_name.toLowerCase().includes(q);
-        const matchRef = getEngagementJobReference(eng).toLowerCase().includes(q);
-        const matchId = eng.engagement_id.toLowerCase().includes(q);
-        if (!matchName && !matchRef && !matchId) return false;
-      }
-      return true;
-    });
+    return engagements
+      .filter((eng) => {
+        if (!evaluateEngagementAccess(currentUser, eng).canView) return false;
+        if (deptFilter !== 'ALL' && eng.department !== deptFilter) return false;
+        if (statusFilter !== 'ALL' && eng.status !== statusFilter) return false;
+        if (search.trim()) {
+          const q = search.trim().toLowerCase();
+          const matchName = eng.client_info.client_name.toLowerCase().includes(q);
+          const matchRef = getEngagementJobReference(eng).toLowerCase().includes(q);
+          const matchId = eng.engagement_id.toLowerCase().includes(q);
+          if (!matchName && !matchRef && !matchId) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const diff = getEngagementActivityEpoch(b) - getEngagementActivityEpoch(a);
+        if (diff !== 0) return diff;
+        return Date.parse(b.created_at || '') - Date.parse(a.created_at || '');
+      });
   }, [engagements, currentUser, deptFilter, statusFilter, search]);
 
   const allAccessible = useMemo(
@@ -80,6 +102,12 @@ export const EngagementList: React.FC<EngagementListProps> = ({
     (e) => e.status === 'PENDING_LEVEL_1' || e.status === 'PENDING_LEVEL_2'
   ).length;
   const approvedCount = allAccessible.filter((e) => e.status === 'APPROVED_COMPLETED').length;
+  const draftOrReturnedCount = allAccessible.filter(
+    (e) =>
+      e.status === 'DRAFT' ||
+      e.status === 'RETURNED_BY_LEVEL_1' ||
+      e.status === 'RETURNED_BY_LEVEL_2'
+  ).length;
 
   return (
     <div className="space-y-6">
@@ -101,9 +129,11 @@ export const EngagementList: React.FC<EngagementListProps> = ({
               onChange={(e) => setNewDept(e.target.value as Department)}
               className="rounded-md border border-[#303841]/25 bg-white px-2.5 py-2 text-xs font-semibold text-[#303841]"
             >
-              <option value="AUDIT">Audit Dept</option>
-              <option value="ACCOUNTS">Accounts Dept</option>
-              <option value="FINANCE">Finance Dept</option>
+              {creatableDepartments.map((dept) => (
+                <option key={dept} value={dept}>
+                  {getDepartmentLabel(dept)} Dept
+                </option>
+              ))}
             </select>
             <button
               type="button"
@@ -148,13 +178,13 @@ export const EngagementList: React.FC<EngagementListProps> = ({
         </div>
         <div className="rounded-lg border border-[#303841]/15 bg-white p-4">
           <p className="text-[11px] font-semibold uppercase tracking-wide text-[#303841]/60">
-            Privacy Filtered
+            Draft &amp; Returned
           </p>
           <p className="mt-1 font-mono text-2xl font-bold text-[#303841]/75 tabular-nums">
-            {hiddenCount}
+            {draftOrReturnedCount}
           </p>
           <p className="text-[11px] text-[#303841]/60 flex items-center gap-1">
-            <EyeOff className="h-3 w-3" /> Unassigned / stage-gated
+            <FileEdit className="h-3 w-3" /> In preparation or revision
           </p>
         </div>
       </div>
@@ -250,6 +280,7 @@ export const EngagementList: React.FC<EngagementListProps> = ({
                   const isOverHours =
                     eng.time_budget.allowed_hours_cap > 0 &&
                     eng.time_budget.total_planned_hours > eng.time_budget.allowed_hours_cap;
+                  const lastActivity = resolveEngagementLastActivity(eng);
 
                   return (
                     <tr
@@ -304,6 +335,14 @@ export const EngagementList: React.FC<EngagementListProps> = ({
                           </div>
                         )}
                         <p className="mt-0.5 text-[11px] text-[#64748B]">{access.accessModeLabel}</p>
+                        {lastActivity.timestamp && (
+                          <p className="mt-0.5 text-[10px] text-[#64748B]/90 tabular-nums">
+                            Updated: {formatDateTimeDisplay(lastActivity.timestamp)} ·{' '}
+                            <span className="font-medium text-[#303841]/80">
+                              {lastActivity.label}
+                            </span>
+                          </p>
+                        )}
                       </td>
                       <td className="px-4 py-3.5 text-right">
                         <button

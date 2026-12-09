@@ -31,6 +31,7 @@ import {
   getStageGatedSignatureBoxes,
   type PdfDocumentMode,
 } from '../utils/budgetPdfExporter';
+import { getMaterialAmendments } from '../utils/approverAmendments';
 
 interface BudgetSummaryPdfModalProps {
   engagement: AuditEngagement;
@@ -89,7 +90,7 @@ export const BudgetSummaryPdfModal: React.FC<BudgetSummaryPdfModalProps> = ({
   const matrixRows = getSideBySideFeeMatrixRows(engagement);
   const partnerSummary = getPartnerFeeDeterminationSummary(engagement, rpg7);
   const savedRationale = engagement.approvals.fee_variance_reason?.trim() || '';
-  const amendments = engagement.amendment_history || [];
+  const amendments = getMaterialAmendments(engagement.amendment_history);
 
   const isNewCo = Boolean(engagement.prior_fees.newly_incorporated);
   const quotationIssued = Boolean(engagement.quotation.quotation_issued);

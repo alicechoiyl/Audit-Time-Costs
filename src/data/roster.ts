@@ -1,122 +1,245 @@
-import type { AuditSection, Department, StaffMember } from '../types/audit';
+import type {
+  AdminSystemRole,
+  AuditSection,
+  Department,
+  EngagementRole,
+  StaffMember,
+  SystemRole,
+} from '../types/audit';
 
-const STORAGE_ROSTER_KEY = 'meridian_timecost_roster_v4';
+const STORAGE_ROSTER_KEY = 'meridian_timecost_roster_v6';
+
+const VALID_ENGAGEMENT_ROLES: EngagementRole[] = [
+  'EXECUTOR',
+  'FIRST_REVIEWER',
+  'SECOND_REVIEWER',
+  'FINAL_REVIEWER',
+];
+
+const VALID_SYSTEM_ROLES: AdminSystemRole[] = [
+  'LEVEL_1_APPROVER',
+  'LEVEL_2_APPROVER',
+  'SYSTEM_ADMIN',
+];
+
+/**
+ * Derives compatibility legacy roles array for backend API headers & audit logs.
+ * Strictly maps System Roles to approval/admin tokens so holding an Engagement Role
+ * alone (e.g. FINAL_REVIEWER) never elevates backend System Role privileges.
+ */
+export function deriveLegacyRoles(
+  engagementRoles: EngagementRole[],
+  systemRoles: AdminSystemRole[]
+): SystemRole[] {
+  const out: SystemRole[] = [];
+  if (engagementRoles.includes('EXECUTOR')) out.push('EXECUTOR');
+  if (
+    engagementRoles.includes('FIRST_REVIEWER') ||
+    engagementRoles.includes('SECOND_REVIEWER')
+  ) {
+    out.push('REVIEWER');
+  }
+  if (systemRoles.includes('LEVEL_1_APPROVER')) out.push('MANAGER');
+  if (systemRoles.includes('LEVEL_2_APPROVER')) out.push('PARTNER');
+  if (systemRoles.includes('SYSTEM_ADMIN')) out.push('SYSTEM_ADMIN');
+  return out;
+}
+
+export function normalizeStaffMember(raw: Partial<StaffMember>): StaffMember {
+  let engagementRoles: EngagementRole[] = [];
+  let systemRoles: AdminSystemRole[] = [];
+
+  if (Array.isArray(raw.engagement_roles) || Array.isArray(raw.system_roles)) {
+    engagementRoles = Array.from(
+      new Set(
+        (Array.isArray(raw.engagement_roles) ? raw.engagement_roles : []).filter(
+          (r): r is EngagementRole => VALID_ENGAGEMENT_ROLES.includes(r as EngagementRole)
+        )
+      )
+    );
+    systemRoles = Array.from(
+      new Set(
+        (Array.isArray(raw.system_roles) ? raw.system_roles : []).filter(
+          (r): r is AdminSystemRole => VALID_SYSTEM_ROLES.includes(r as AdminSystemRole)
+        )
+      )
+    );
+  } else {
+    const legacyRaw: string[] = Array.isArray(raw.roles) && raw.roles.length > 0
+      ? (raw.roles as string[])
+      : raw.role
+      ? [String(raw.role)]
+      : ['EXECUTOR'];
+
+    if (legacyRaw.includes('EXECUTOR')) engagementRoles.push('EXECUTOR');
+    if (legacyRaw.includes('REVIEWER')) engagementRoles.push('FIRST_REVIEWER');
+    if (legacyRaw.includes('MANAGER')) {
+      engagementRoles.push('SECOND_REVIEWER');
+      systemRoles.push('LEVEL_1_APPROVER');
+    }
+    if (legacyRaw.includes('PARTNER')) {
+      engagementRoles.push('FINAL_REVIEWER');
+      systemRoles.push('LEVEL_2_APPROVER');
+    }
+    if (legacyRaw.includes('SYSTEM_ADMIN')) {
+      systemRoles.push('SYSTEM_ADMIN');
+    }
+    engagementRoles = Array.from(new Set(engagementRoles));
+    systemRoles = Array.from(new Set(systemRoles));
+  }
+
+  if (engagementRoles.length === 0 && systemRoles.length === 0) {
+    engagementRoles = ['EXECUTOR'];
+  }
+
+  const derivedRoles = deriveLegacyRoles(engagementRoles, systemRoles);
+  const departments: Department[] =
+    Array.isArray(raw.departments) && raw.departments.length > 0
+      ? (raw.departments.filter(
+          (d) => d === 'AUDIT' || d === 'ACCOUNTS' || d === 'FINANCE'
+        ) as Department[])
+      : ['AUDIT'];
+
+  return {
+    ...(raw as StaffMember),
+    engagement_roles: engagementRoles,
+    system_roles: systemRoles,
+    roles: derivedRoles,
+    role: derivedRoles[0] || null,
+    departments: departments.length > 0 ? departments : ['AUDIT'],
+    executor_tier: (raw.executor_tier as StaffMember['executor_tier']) || 'L1',
+    is_active: raw.is_active !== undefined ? Boolean(raw.is_active) : true,
+    is_locked: Boolean(raw.is_locked),
+    failed_login_attempts: Number(raw.failed_login_attempts || 0),
+  };
+}
 
 export function createSeedRoster(): StaffMember[] {
-  return [
+  const rawSeeds: Array<
+    Omit<StaffMember, 'roles' | 'role'>
+  > = [
     {
-      id: 'staff-exec-1',
-      name: 'Alice Tan',
+      id: 'staff-weijie',
+      name: 'Lim Wei Jie',
       title: 'Audit Associate (Executor L1)',
-      roles: ['EXECUTOR'],
-      role: 'EXECUTOR',
-      departments: ['AUDIT', 'ACCOUNTS'],
+      engagement_roles: ['EXECUTOR'],
+      system_roles: [],
+      departments: ['AUDIT'],
       executor_tier: 'L1',
-      email: 'alice.tan@meridian-firm.my',
+      email: 'weijie.lim@ingwang.my',
       is_active: true,
       is_locked: false,
       failed_login_attempts: 0,
       account_status: 'ACTIVE',
     },
     {
-      id: 'staff-exec-2',
-      name: 'Daniel Lim',
+      id: 'staff-aina',
+      name: 'Nurul Aina',
       title: 'Senior Associate (Executor L2)',
-      roles: ['EXECUTOR'],
-      role: 'EXECUTOR',
-      departments: ['AUDIT', 'FINANCE'],
+      engagement_roles: ['EXECUTOR'],
+      system_roles: [],
+      departments: ['AUDIT', 'ACCOUNTS'],
       executor_tier: 'L2',
-      email: 'daniel.lim@meridian-firm.my',
+      email: 'aina.nurul@ingwang.my',
       is_active: true,
       is_locked: false,
       failed_login_attempts: 0,
       account_status: 'ACTIVE',
     },
     {
-      id: 'staff-exec-3',
-      name: 'Farah Nadia',
-      title: 'Assistant Manager (Executor L3 · Multi-Role L1)',
-      roles: ['EXECUTOR', 'MANAGER'],
-      role: 'EXECUTOR',
-      departments: ['AUDIT', 'ACCOUNTS', 'FINANCE'],
+      id: 'staff-kevin',
+      name: 'Kevin Tan',
+      title: 'Accounts & Finance Executive (Executor L3)',
+      engagement_roles: ['EXECUTOR'],
+      system_roles: [],
+      departments: ['ACCOUNTS', 'FINANCE'],
       executor_tier: 'L3',
-      email: 'farah.nadia@meridian-firm.my',
+      email: 'kevin.tan@tjwgroup.my',
       is_active: true,
       is_locked: false,
       failed_login_attempts: 0,
       account_status: 'ACTIVE',
     },
     {
-      id: 'staff-rev-1',
-      name: 'Kenneth Wong',
-      title: 'Audit Reviewer (1st / 2nd Reviewer)',
-      roles: ['REVIEWER'],
-      role: 'REVIEWER',
+      id: 'staff-meiling',
+      name: 'Chong Mei Ling',
+      title: 'Audit Supervisor (1st Reviewer)',
+      engagement_roles: ['FIRST_REVIEWER'],
+      system_roles: [],
       departments: ['AUDIT'],
       executor_tier: 'L3',
-      email: 'kenneth.wong@meridian-firm.my',
+      email: 'meiling.chong@ingwang.my',
       is_active: true,
       is_locked: false,
       failed_login_attempts: 0,
       account_status: 'ACTIVE',
     },
     {
-      id: 'staff-mgr-1',
-      name: 'Priya Nair',
-      title: 'Audit Manager (Level 1 Approver & 2nd Reviewer)',
-      roles: ['MANAGER', 'REVIEWER'],
-      role: 'MANAGER',
-      departments: ['AUDIT'],
-      executor_tier: 'L3',
-      email: 'priya.nair@meridian-firm.my',
-      is_active: true,
-      is_locked: false,
-      failed_login_attempts: 0,
-      account_status: 'ACTIVE',
-    },
-    {
-      id: 'staff-partner-1',
-      name: 'Dato’ Raymond Chong',
-      title: 'Managing Partner (Level 2 Approver)',
-      roles: ['PARTNER'],
-      role: 'PARTNER',
+      id: 'staff-aminah',
+      name: 'Siti Aminah',
+      title: 'Audit Manager (2nd Reviewer · Level 1 Approver)',
+      engagement_roles: ['SECOND_REVIEWER'],
+      system_roles: ['LEVEL_1_APPROVER'],
       departments: ['AUDIT', 'ACCOUNTS', 'FINANCE'],
       executor_tier: 'L3',
-      email: 'raymond.chong@meridian-firm.my',
+      email: 'aminah.siti@ingwang.my',
       is_active: true,
       is_locked: false,
       failed_login_attempts: 0,
       account_status: 'ACTIVE',
     },
     {
-      id: 'staff-sys-admin',
-      name: 'Hafizuddin Razak',
+      id: 'staff-darren',
+      name: 'Darren Goh',
+      title: 'Audit Partner (Final Reviewer · Level 2 Approver)',
+      engagement_roles: ['FINAL_REVIEWER'],
+      system_roles: ['LEVEL_2_APPROVER'],
+      departments: ['AUDIT'],
+      executor_tier: 'L3',
+      email: 'darren.goh@ingwang.my',
+      is_active: true,
+      is_locked: false,
+      failed_login_attempts: 0,
+      account_status: 'ACTIVE',
+    },
+    {
+      id: 'staff-grace',
+      name: 'Datin Grace Lee',
+      title: 'Managing Partner (Final Reviewer · Level 2 Approver)',
+      engagement_roles: ['FINAL_REVIEWER'],
+      system_roles: ['LEVEL_2_APPROVER'],
+      departments: ['AUDIT', 'ACCOUNTS', 'FINANCE'],
+      executor_tier: 'L3',
+      email: 'grace.lee@tjwgroup.my',
+      is_active: true,
+      is_locked: false,
+      failed_login_attempts: 0,
+      account_status: 'ACTIVE',
+    },
+    {
+      id: 'staff-hafiz',
+      name: 'Hafiz Rahman',
       title: 'System Administrator',
-      roles: ['SYSTEM_ADMIN'],
-      role: 'SYSTEM_ADMIN',
+      engagement_roles: [],
+      system_roles: ['SYSTEM_ADMIN'],
       departments: ['AUDIT', 'ACCOUNTS', 'FINANCE'],
       executor_tier: 'L3',
-      email: 'sysadmin@meridian-firm.my',
+      email: 'hafiz.rahman@tjwgroup.my',
       is_active: true,
       is_locked: false,
       failed_login_attempts: 0,
       account_status: 'ACTIVE',
-    },
-    {
-      id: 'staff-locked-1',
-      name: 'Jason Koh (Locked Test User)',
-      title: 'Junior Associate (Executor L1 — Locked)',
-      roles: ['EXECUTOR'],
-      role: 'EXECUTOR',
-      departments: ['AUDIT'],
-      executor_tier: 'L1',
-      email: 'jason.koh@meridian-firm.my',
-      is_active: true,
-      is_locked: true,
-      failed_login_attempts: 5,
-      account_status: 'LOCKED',
     },
   ];
+
+  return rawSeeds.map((seed) => {
+    const roles = deriveLegacyRoles(seed.engagement_roles, seed.system_roles);
+    return {
+      ...seed,
+      roles,
+      role: roles[0] || null,
+    };
+  });
 }
 
 export function getStoredDepartmentRoster(): StaffMember[] {
@@ -125,31 +248,7 @@ export function getStoredDepartmentRoster(): StaffMember[] {
     if (saved) {
       const parsed = JSON.parse(saved);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed
-          .filter((s) => s.id !== 'staff-audit-admin')
-          .map((s) => {
-            const rawRoles: string[] = Array.isArray(s.roles) && s.roles.length > 0
-              ? s.roles
-              : s.role
-              ? [s.role]
-              : ['EXECUTOR'];
-            const cleanedRoles = rawRoles.filter((r) => r !== 'AUDIT_ADMIN');
-            const roles = (cleanedRoles.length > 0 ? cleanedRoles : ['EXECUTOR']) as StaffMember['roles'];
-            const departments: Department[] =
-              Array.isArray(s.departments) && s.departments.length > 0
-                ? s.departments
-                : ['AUDIT'];
-            return {
-              ...s,
-              roles,
-              role: roles[0] || null,
-              departments,
-              executor_tier: s.executor_tier || 'L1',
-              is_active: s.is_active !== undefined ? s.is_active : true,
-              is_locked: Boolean(s.is_locked),
-              failed_login_attempts: Number(s.failed_login_attempts || 0),
-            } as StaffMember;
-          });
+        return parsed.map((s) => normalizeStaffMember(s));
       }
     }
   } catch {
@@ -162,7 +261,8 @@ export function getStoredDepartmentRoster(): StaffMember[] {
 
 export function saveDepartmentRoster(roster: StaffMember[]): void {
   try {
-    localStorage.setItem(STORAGE_ROSTER_KEY, JSON.stringify(roster));
+    const normalized = roster.map((s) => normalizeStaffMember(s));
+    localStorage.setItem(STORAGE_ROSTER_KEY, JSON.stringify(normalized));
   } catch {
     // Ignore storage quota errors
   }
@@ -174,18 +274,102 @@ export function getStaffById(id: string | null, roster?: StaffMember[]): StaffMe
   return r.find((s) => s.id === id);
 }
 
-export function getDefaultManager(roster?: StaffMember[]): StaffMember | undefined {
+export function getDefaultManager(
+  roster?: StaffMember[],
+  department?: Department
+): StaffMember | undefined {
   const r = roster ?? getStoredDepartmentRoster();
-  return r.find((s) => s.roles.includes('MANAGER') && !s.roles.includes('EXECUTOR') && s.is_active)
-    ?? r.find((s) => s.roles.includes('MANAGER') && s.is_active);
+  const inDept = (s: StaffMember) =>
+    !department || s.departments.includes(department);
+  return (
+    r.find(
+      (s) =>
+        s.is_active &&
+        !s.is_locked &&
+        inDept(s) &&
+        s.engagement_roles.includes('SECOND_REVIEWER') &&
+        !s.engagement_roles.includes('EXECUTOR')
+    ) ??
+    r.find(
+      (s) =>
+        s.is_active &&
+        !s.is_locked &&
+        inDept(s) &&
+        (s.engagement_roles.includes('SECOND_REVIEWER') ||
+          s.system_roles.includes('LEVEL_1_APPROVER'))
+    ) ??
+    r.find(
+      (s) =>
+        s.is_active &&
+        !s.is_locked &&
+        (s.engagement_roles.includes('SECOND_REVIEWER') ||
+          s.system_roles.includes('LEVEL_1_APPROVER'))
+    )
+  );
 }
 
-export function getDefaultPartner(roster?: StaffMember[]): StaffMember | undefined {
+export function getDefaultFirstReviewer(
+  roster?: StaffMember[],
+  department?: Department
+): StaffMember | undefined {
   const r = roster ?? getStoredDepartmentRoster();
-  return r.find((s) => s.roles.includes('PARTNER') && s.is_active);
+  const inDept = (s: StaffMember) =>
+    !department || s.departments.includes(department);
+  return (
+    r.find(
+      (s) =>
+        s.is_active &&
+        !s.is_locked &&
+        inDept(s) &&
+        s.engagement_roles.includes('FIRST_REVIEWER')
+    ) ??
+    r.find(
+      (s) =>
+        s.is_active &&
+        !s.is_locked &&
+        s.engagement_roles.includes('FIRST_REVIEWER')
+    )
+  );
+}
+
+export function getDefaultPartner(
+  roster?: StaffMember[],
+  department?: Department
+): StaffMember | undefined {
+  const r = roster ?? getStoredDepartmentRoster();
+  const inDept = (s: StaffMember) =>
+    !department || s.departments.includes(department);
+  return (
+    r.find(
+      (s) =>
+        s.is_active &&
+        !s.is_locked &&
+        inDept(s) &&
+        s.engagement_roles.includes('FINAL_REVIEWER')
+    ) ??
+    r.find(
+      (s) =>
+        s.is_active &&
+        !s.is_locked &&
+        inDept(s) &&
+        s.system_roles.includes('LEVEL_2_APPROVER')
+    ) ??
+    r.find(
+      (s) =>
+        s.is_active &&
+        !s.is_locked &&
+        (s.engagement_roles.includes('FINAL_REVIEWER') ||
+          s.system_roles.includes('LEVEL_2_APPROVER'))
+    )
+  );
 }
 
 export const INDUSTRY_OPTIONS = [
+  'Manufacturing & Engineering',
+  'Wholesale & Retail Trade',
+  'Information Technology & Software',
+  'Logistics, Freight & Warehousing',
+  'Professional & Corporate Services',
   'Manufacturing & trading',
   'Insurance',
   'Banks & financial institutions',
@@ -194,7 +378,6 @@ export const INDUSTRY_OPTIONS = [
   'Construction companies',
   'Other entities',
   'Wholesale & General Trading',
-  'Logistics, Freight & Warehousing',
   'Healthcare & Medical Devices',
 ] as const;
 

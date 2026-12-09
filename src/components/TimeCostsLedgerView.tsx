@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Clock, Paperclip, Plus, Trash2 } from 'lucide-react';
 import type {
   ActingCapacity,
@@ -16,9 +16,12 @@ import {
   getChargeRateForCapacity,
   getDepartmentLabel,
   getEngagementJobReference,
-  getExecutorCapacityForTier,
 } from '../utils/rpg7';
-import { evaluateEngagementAccess, hasRole } from '../utils/permissions';
+import {
+  evaluateEngagementAccess,
+  getAssignedEngagementSlotLabels,
+  getRecommendedActingCapacityForEngagement,
+} from '../utils/permissions';
 
 interface TimeCostsLedgerViewProps {
   currentUser: StaffMember;
@@ -51,11 +54,6 @@ export const TimeCostsLedgerView: React.FC<TimeCostsLedgerViewProps> = ({
   );
 
   const defaultDept: Department = currentUser.departments?.[0] || 'AUDIT';
-  const defaultCap: ActingCapacity = hasRole(currentUser, 'PARTNER')
-    ? 'PARTNER'
-    : hasRole(currentUser, 'REVIEWER') && !hasRole(currentUser, 'EXECUTOR')
-    ? 'REVIEWER'
-    : getExecutorCapacityForTier(currentUser.executor_tier);
 
   const [selectedDept, setSelectedDept] = useState<Department>(defaultDept);
   const filteredForDept = loggableEngagements.filter((e) => e.department === selectedDept);
@@ -69,7 +67,9 @@ export const TimeCostsLedgerView: React.FC<TimeCostsLedgerViewProps> = ({
     loggableEngagements[0] ||
     null;
 
-  const [actingCapacity, setActingCapacity] = useState<ActingCapacity>(defaultCap);
+  const [actingCapacity, setActingCapacity] = useState<ActingCapacity>(() =>
+    getRecommendedActingCapacityForEngagement(currentUser, activeEngagement)
+  );
   const [sectionCode, setSectionCode] = useState<string>(
     activeEngagement?.time_budget.sections[0]?.section_code || ''
   );
@@ -78,6 +78,22 @@ export const TimeCostsLedgerView: React.FC<TimeCostsLedgerViewProps> = ({
   const [notes, setNotes] = useState<string>('');
   const [attachments, setAttachments] = useState<TimeCostAttachment[]>([]);
   const [filterEngId, setFilterEngId] = useState<string>('ALL');
+
+  // Auto-sync Acting Capacity & rate with the user's assigned Engagement Team role on the selected engagement
+  useEffect(() => {
+    setActingCapacity(getRecommendedActingCapacityForEngagement(currentUser, activeEngagement));
+  }, [currentUser, activeEngagement?.engagement_id, activeEngagement?.team_assignment]);
+
+  // Reset job filter if switched user can no longer view the previously filtered engagement
+  useEffect(() => {
+    if (filterEngId !== 'ALL' && !visibleEngagementIds.has(filterEngId)) {
+      setFilterEngId('ALL');
+    }
+  }, [filterEngId, visibleEngagementIds]);
+
+  const assignedSlotLabels = activeEngagement
+    ? getAssignedEngagementSlotLabels(currentUser, activeEngagement)
+    : [];
 
   const resolvedSection =
     activeEngagement?.time_budget.sections.find((s) => s.section_code === sectionCode) ||
@@ -268,6 +284,11 @@ export const TimeCostsLedgerView: React.FC<TimeCostsLedgerViewProps> = ({
                     </option>
                   ))}
                 </select>
+                {assignedSlotLabels.length > 0 && (
+                  <p className="mt-1 text-[10px] font-medium text-[#76ABAE]">
+                    Synced with Team Slot: {assignedSlotLabels.join(', ')}
+                  </p>
+                )}
               </div>
 
               <div>

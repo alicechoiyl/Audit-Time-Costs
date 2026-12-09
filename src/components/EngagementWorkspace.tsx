@@ -61,6 +61,7 @@ import {
   isAccountsDoneByTu,
   isQuotationRowRange,
   type QuotationFeeKey,
+  sanitizeAuditFileNumber,
   sortTargetFeeCategories,
   TARGET_FEE_CATEGORY_OPTIONS,
 } from '../utils/rpg7';
@@ -69,7 +70,7 @@ import {
   createEmpty26Sections,
   INDUSTRY_OPTIONS,
 } from '../data/roster';
-import { evaluateEngagementAccess, hasAnyRole } from '../utils/permissions';
+import { evaluateEngagementAccess, hasEngagementRole } from '../utils/permissions';
 import {
   extractFinancialsFromEngagementDocs,
   verifyEngagementDocsWithAi,
@@ -122,6 +123,11 @@ interface EngagementWorkspaceProps {
     eng: AuditEngagement,
     payload: PartnerFeeDecisionPayload,
     pendingAmendments?: ApproverAmendmentEntry[]
+  ) => void;
+  onReviseConfirmedFee: (
+    eng: AuditEngagement,
+    payload: PartnerFeeDecisionPayload,
+    revisionReason: string
   ) => void;
   onLevel2Return: (
     eng: AuditEngagement,
@@ -205,6 +211,7 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
   onLevel1Approve,
   onLevel1Return,
   onLevel2Approve,
+  onReviseConfirmedFee,
   onLevel2Return,
   onUpdateExtension,
   onOpenIndependenceModal,
@@ -224,6 +231,7 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
   const [previewDoc, setPreviewDoc] = useState<EngagementDocument | null>(null);
   const [isZippingDocs, setIsZippingDocs] = useState(false);
   const [lastSavedAt, setLastSavedAt] = useState('');
+  const [clientDetailsSavedAt, setClientDetailsSavedAt] = useState('');
   const [amendmentsSavedAt, setAmendmentsSavedAt] = useState('');
   const [l1Notes, setL1Notes] = useState(engagement.approvals.manager_notes || '');
   const [l1ReturnNote, setL1ReturnNote] = useState('');
@@ -332,8 +340,7 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
       client_info: {
         ...engagement.client_info,
         file_number: dept === 'AUDIT' ? engagement.client_info.file_number || '' : undefined,
-        audit_start_year:
-          dept === 'AUDIT' ? engagement.client_info.audit_start_year || '' : undefined,
+        audit_start_year: engagement.client_info.audit_start_year || '',
         target_fee_category:
           dept === 'AUDIT'
             ? engagement.client_info.target_fee_category || 'AUDIT_FEE'
@@ -525,6 +532,40 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
 
   const addressLines = getCompanyAddressLines(engagement.client_info);
 
+  const markClientDetailsSaved = () => {
+    setClientDetailsSavedAt(
+      new Date().toLocaleTimeString('en-MY', { hour: '2-digit', minute: '2-digit' })
+    );
+  };
+
+  const handleUpdateClientParticulars = (
+    patch: Partial<
+      Pick<
+        AuditEngagement['client_info'],
+        | 'registration_no'
+        | 'audit_start_year'
+        | 'company_address_line1'
+        | 'company_address_line2'
+        | 'company_address_line3'
+        | 'company_address_line4'
+        | 'company_address'
+      >
+    >
+  ) => {
+    const now = new Date().toISOString();
+    onUpdateEngagement({
+      ...engagement,
+      updated_at: now,
+      lastActivityAt: now,
+      lastActivityLabel: 'Details Updated',
+      client_info: {
+        ...engagement.client_info,
+        ...patch,
+      },
+    });
+    markClientDetailsSaved();
+  };
+
   const handleAddressLineChange = (lineIndex: 0 | 1 | 2 | 3, value: string) => {
     const nextLines: [string, string, string, string] = [...addressLines] as [
       string,
@@ -533,19 +574,33 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
       string
     ];
     nextLines[lineIndex] = value;
-    onUpdateEngagement({
-      ...engagement,
-      client_info: {
-        ...engagement.client_info,
-        company_address_line1: nextLines[0],
-        company_address_line2: nextLines[1],
-        company_address_line3: nextLines[2],
-        company_address_line4: nextLines[3],
-        company_address: nextLines
-          .map((l) => l.trim())
-          .filter(Boolean)
-          .join('\n'),
-      },
+    handleUpdateClientParticulars({
+      company_address_line1: nextLines[0],
+      company_address_line2: nextLines[1],
+      company_address_line3: nextLines[2],
+      company_address_line4: nextLines[3],
+      company_address: nextLines
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .join('\n'),
+    });
+  };
+
+  const handleSaveClientDetailsClick = () => {
+    const trimmedLines: [string, string, string, string] = [
+      addressLines[0].trim(),
+      addressLines[1].trim(),
+      addressLines[2].trim(),
+      addressLines[3].trim(),
+    ];
+    handleUpdateClientParticulars({
+      registration_no: (engagement.client_info.registration_no || '').trim(),
+      audit_start_year: (engagement.client_info.audit_start_year || '').trim(),
+      company_address_line1: trimmedLines[0],
+      company_address_line2: trimmedLines[1],
+      company_address_line3: trimmedLines[2],
+      company_address_line4: trimmedLines[3],
+      company_address: trimmedLines.filter(Boolean).join('\n'),
     });
   };
 
@@ -666,37 +721,116 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
     }
   };
 
-  const toggleTeamMember = (
-    field: 'pic_ids' | 'first_reviewer_ids' | 'second_reviewer_ids',
-    memberId: string
-  ) => {
+  const syncTimeBudgetForLeadExecutor = (
+    base: AuditEngagement,
+    leadStaff: StaffMember | undefined
+  ): AuditEngagement['time_budget'] => {
+    if (!leadStaff) return base.time_budget;
+    const tier = leadStaff.executor_tier || 'L1';
+    const rate = getExecutorRateForTier(tier);
+    const activeFee = computeActiveEngagementFee(base);
+    const hourBreakdown = calculateHourBudgetBreakdown(activeFee, rate);
+    return {
+      ...base.time_budget,
+      executor_tier: tier,
+      charge_out_rate: rate,
+      active_engagement_fee: activeFee,
+      total_allowable_hours: hourBreakdown.totalAllowableHours,
+      clear_review_reserve_hours: hourBreakdown.clearReviewReserveHours,
+      allowed_hours_cap: hourBreakdown.plannableSectionCapHours,
+    };
+  };
+
+  const toggleExecutorMember = (memberId: string) => {
     if (readOnly) return;
-    const current = engagement.team_assignment[field] || [];
+    const current = engagement.team_assignment.pic_ids || [];
     const nextList = current.includes(memberId)
       ? current.filter((id) => id !== memberId)
       : [...current, memberId];
 
-    let nextTeam = {
-      ...engagement.team_assignment,
-      [field]: nextList,
+    const nextLeadId = nextList.includes(engagement.team_assignment.lead_pic_id)
+      ? engagement.team_assignment.lead_pic_id
+      : nextList[0] || '';
+    const nextLead = roster.find((s) => s.id === nextLeadId);
+
+    const nextEngagement: AuditEngagement = {
+      ...engagement,
+      updated_at: new Date().toISOString(),
+      team_assignment: {
+        ...engagement.team_assignment,
+        pic_ids: nextList,
+        lead_pic_id: nextLead?.id || '',
+        lead_pic_name: nextLead?.name || '',
+        lead_pic_email: nextLead?.email || '',
+      },
     };
+    nextEngagement.time_budget = syncTimeBudgetForLeadExecutor(nextEngagement, nextLead);
+    onUpdateEngagement(nextEngagement);
+  };
 
-    if (field === 'pic_ids' && nextList.length > 0 && !nextList.includes(nextTeam.lead_pic_id)) {
-      const nextLead = roster.find((s) => s.id === nextList[0]);
-      if (nextLead) {
-        nextTeam = {
-          ...nextTeam,
-          lead_pic_id: nextLead.id,
-          lead_pic_name: nextLead.name,
-          lead_pic_email: nextLead.email,
-        };
-      }
-    }
-
+  const toggleFirstReviewerMember = (memberId: string) => {
+    if (readOnly) return;
+    const current = engagement.team_assignment.first_reviewer_ids || [];
+    const nextList = current.includes(memberId)
+      ? current.filter((id) => id !== memberId)
+      : [...current, memberId];
     onUpdateEngagement({
       ...engagement,
       updated_at: new Date().toISOString(),
-      team_assignment: nextTeam,
+      team_assignment: {
+        ...engagement.team_assignment,
+        first_reviewer_ids: nextList,
+      },
+    });
+  };
+
+  const toggleSecondReviewerMember = (memberId: string) => {
+    if (readOnly) return;
+    const current = engagement.team_assignment.second_reviewer_ids || [];
+    const nextList = current.includes(memberId)
+      ? current.filter((id) => id !== memberId)
+      : [...current, memberId];
+    const primaryMgrId = nextList.includes(engagement.team_assignment.manager_id || '')
+      ? engagement.team_assignment.manager_id || ''
+      : nextList[0] || '';
+    const primaryMgr = roster.find((s) => s.id === primaryMgrId);
+    onUpdateEngagement({
+      ...engagement,
+      updated_at: new Date().toISOString(),
+      team_assignment: {
+        ...engagement.team_assignment,
+        second_reviewer_ids: nextList,
+        manager_id: primaryMgr?.id || '',
+        manager_name: primaryMgr?.name || '',
+      },
+    });
+  };
+
+  const toggleFinalReviewerMember = (memberId: string) => {
+    if (readOnly) return;
+    const current =
+      engagement.team_assignment.final_reviewer_ids &&
+      engagement.team_assignment.final_reviewer_ids.length > 0
+        ? engagement.team_assignment.final_reviewer_ids
+        : engagement.team_assignment.partner_id
+        ? [engagement.team_assignment.partner_id]
+        : [];
+    const nextList = current.includes(memberId)
+      ? current.filter((id) => id !== memberId)
+      : [...current, memberId];
+    const primaryPartnerId = nextList.includes(engagement.team_assignment.partner_id || '')
+      ? engagement.team_assignment.partner_id || ''
+      : nextList[0] || '';
+    const primaryPartner = roster.find((s) => s.id === primaryPartnerId);
+    onUpdateEngagement({
+      ...engagement,
+      updated_at: new Date().toISOString(),
+      team_assignment: {
+        ...engagement.team_assignment,
+        final_reviewer_ids: nextList,
+        partner_id: primaryPartner?.id || '',
+        partner_name: primaryPartner?.name || '',
+      },
     });
   };
 
@@ -749,13 +883,58 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
     engagement.schedule.target_completion_date
   );
 
-  const availablePicStaff = roster.filter((s) => s.is_active && s.roles.includes('EXECUTOR'));
-  const availableReviewerStaff = roster.filter(
-    (s) => s.is_active && (s.roles.includes('REVIEWER') || s.roles.includes('MANAGER'))
+  const matchesDeptAndRole = (
+    staff: StaffMember,
+    role: 'EXECUTOR' | 'FIRST_REVIEWER' | 'SECOND_REVIEWER' | 'FINAL_REVIEWER',
+    alreadySelectedIds: string[]
+  ) =>
+    alreadySelectedIds.includes(staff.id) ||
+    (staff.is_active &&
+      !staff.is_locked &&
+      staff.departments.includes(engagement.department) &&
+      hasEngagementRole(staff, role));
+
+  const assignedExecutorIds = engagement.team_assignment.pic_ids || [];
+  const assignedFirstReviewerIds = engagement.team_assignment.first_reviewer_ids || [];
+  const assignedSecondReviewerIds = engagement.team_assignment.second_reviewer_ids || [];
+  const assignedFinalReviewerIds: string[] =
+    engagement.team_assignment.final_reviewer_ids &&
+    engagement.team_assignment.final_reviewer_ids.length > 0
+      ? engagement.team_assignment.final_reviewer_ids
+      : engagement.team_assignment.partner_id
+      ? [engagement.team_assignment.partner_id]
+      : [];
+
+  const availableExecutorStaff = roster.filter((s) =>
+    matchesDeptAndRole(s, 'EXECUTOR', assignedExecutorIds)
+  );
+  const availableFirstReviewerStaff = roster.filter((s) =>
+    matchesDeptAndRole(s, 'FIRST_REVIEWER', assignedFirstReviewerIds)
+  );
+  const availableSecondReviewerStaff = roster.filter((s) =>
+    matchesDeptAndRole(s, 'SECOND_REVIEWER', assignedSecondReviewerIds)
+  );
+  const availableFinalReviewerStaff = roster.filter((s) =>
+    matchesDeptAndRole(s, 'FINAL_REVIEWER', assignedFinalReviewerIds)
   );
 
+  const missingTeamSlots: string[] = [];
+  if (assignedExecutorIds.length === 0) missingTeamSlots.push('Executor');
+  if (assignedFirstReviewerIds.length === 0) {
+    missingTeamSlots.push('1st Reviewer (Supervisor)');
+  }
+  if (assignedSecondReviewerIds.length === 0) {
+    missingTeamSlots.push('2nd Reviewer (Manager)');
+  }
+  if (assignedFinalReviewerIds.length === 0) {
+    missingTeamSlots.push('Final Reviewer (Partner)');
+  }
+  const assignedTeamSlotsCount = 4 - missingTeamSlots.length;
+  const missingEngagementTeam = isAudit && missingTeamSlots.length > 0;
+
   const jobRef = getEngagementJobReference(engagement);
-  const missingAuditFileNumber = isAudit && !engagement.client_info.file_number?.trim();
+  const sanitizedAuditFileNumber = sanitizeAuditFileNumber(engagement.client_info.file_number);
+  const missingAuditFileNumber = isAudit && !sanitizedAuditFileNumber;
   const missingFeeCategory = getSelectedTargetFeeCategories(engagement).length === 0;
 
   const canSubmitValidation =
@@ -763,6 +942,7 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
     Boolean(engagement.client_info.fye_date) &&
     !missingAuditFileNumber &&
     !missingFeeCategory &&
+    !missingEngagementTeam &&
     !isOverCap;
 
   return (
@@ -876,6 +1056,11 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
         const approvedTimestamp = engagement.approvals.partner_approved_at
           ? formatDateDisplay(engagement.approvals.partner_approved_at)
           : '';
+        const revisedPartner =
+          engagement.approvals.partner_revised_by_name || approvingPartner;
+        const revisedTimestamp = engagement.approvals.partner_revised_at
+          ? formatDateDisplay(engagement.approvals.partner_revised_at)
+          : '';
         const partnerRemarks = engagement.approvals.fee_variance_reason?.trim() || '';
 
         const renderLineItemValue = (item: (typeof breakdown.items)[number]) => {
@@ -933,8 +1118,17 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                 </span>
               </div>
               <span className="text-[11px] text-[#303841]/75 whitespace-nowrap">
-                Approved by <strong className="text-[#303841]">{approvingPartner}</strong>
-                {approvedTimestamp ? ` (${approvedTimestamp})` : ''}
+                {revisedTimestamp ? (
+                  <>
+                    Revised by <strong className="text-[#303841]">{revisedPartner}</strong> (
+                    {revisedTimestamp})
+                  </>
+                ) : (
+                  <>
+                    Approved by <strong className="text-[#303841]">{approvingPartner}</strong>
+                    {approvedTimestamp ? ` (${approvedTimestamp})` : ''}
+                  </>
+                )}
               </span>
             </div>
             {partnerRemarks && (
@@ -1038,23 +1232,34 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                 <label className="block text-xs font-semibold text-[#303841]">
                   File Number *
                 </label>
-                <input
-                  type="text"
-                  required
-                  disabled={readOnly}
-                  value={engagement.client_info.file_number || ''}
-                  onChange={(e) =>
-                    onUpdateEngagement({
-                      ...engagement,
-                      client_info: {
-                        ...engagement.client_info,
-                        file_number: e.target.value,
-                      },
-                    })
-                  }
-                  placeholder=""
-                  className="mt-1 w-full rounded-md border border-[#303841]/25 px-3 py-2 font-mono text-xs uppercase text-[#303841] disabled:bg-[#EFE8DD]/40"
-                />
+                <div
+                  className={`mt-1 flex items-stretch overflow-hidden rounded-md border border-[#303841]/25 focus-within:border-[#76ABAE] focus-within:ring-1 focus-within:ring-[#76ABAE] ${
+                    readOnly ? 'bg-[#EFE8DD]/40' : 'bg-white'
+                  }`}
+                >
+                  <span className="inline-flex items-center border-r border-[#303841]/15 bg-[#F8F6F2] px-2.5 font-mono text-xs font-bold text-[#303841] select-none">
+                    AUD-
+                  </span>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    required
+                    disabled={readOnly}
+                    value={sanitizedAuditFileNumber}
+                    onChange={(e) =>
+                      onUpdateEngagement({
+                        ...engagement,
+                        client_info: {
+                          ...engagement.client_info,
+                          file_number: sanitizeAuditFileNumber(e.target.value),
+                        },
+                      })
+                    }
+                    placeholder="1088"
+                    className="w-full min-w-0 bg-transparent px-2.5 py-2 font-mono text-xs text-[#303841] tabular-nums focus:outline-none disabled:cursor-not-allowed"
+                  />
+                </div>
                 <p className="mt-1 font-mono text-[10px] text-[#76ABAE] tabular-nums">
                   Job Ref: <strong>{jobRef}</strong>
                 </p>
@@ -1193,9 +1398,169 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
             );
           })()}
 
-          {/* Audit-Only Letter of Proposed Audit Fee Client Details (Editable by Audit Engagement Team before submission) */}
+          {/* Mandatory Engagement Team Assignment (Audit Only — Hidden for Accounts & Finance) */}
           {isAudit && (
-            <div className="grid grid-cols-1 gap-4 rounded-md border border-[#EFE8DD] bg-[#EFE8DD]/20 p-4 sm:grid-cols-12">
+          <div className="rounded-md border border-[#303841]/15 bg-[#EFE8DD]/25 p-4 space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2DDD5] pb-2.5">
+              <div>
+                <p className="text-xs font-bold text-[#303841]">
+                  Engagement Team *
+                </p>
+                <p className="text-[11px] text-[#303841]/65">
+                  Tick at least one active {getDepartmentLabel(engagement.department)} staff member in each of the 4 mandatory slots. Controls row-level visibility, Independence e-sign, and Time Cost Ledger rates.
+                </p>
+              </div>
+              <span
+                title={
+                  missingEngagementTeam
+                    ? `Missing: ${missingTeamSlots.join(', ')}`
+                    : 'All 4 mandatory engagement team slots assigned'
+                }
+                className={`rounded border px-2.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap ${
+                  missingEngagementTeam
+                    ? 'border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]'
+                    : 'border-[#BBF7D0] bg-[#F0FDF4] text-[#15803D]'
+                }`}
+              >
+                {assignedTeamSlotsCount} / 4 Slots Assigned
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4 text-xs">
+              {(
+                [
+                  {
+                    key: 'EXECUTOR',
+                    title: 'Executor *',
+                    staffList: availableExecutorStaff,
+                    selectedIds: assignedExecutorIds,
+                    onToggle: toggleExecutorMember,
+                    getRateLabel: (staff: StaffMember) =>
+                      `${staff.executor_tier} · RM ${getExecutorRateForTier(staff.executor_tier)}/h`,
+                    emptyText: `No active ${getDepartmentLabel(engagement.department)} Executors.`,
+                  },
+                  {
+                    key: 'FIRST_REVIEWER',
+                    title: '1st Reviewer (Supervisor) *',
+                    staffList: availableFirstReviewerStaff,
+                    selectedIds: assignedFirstReviewerIds,
+                    onToggle: toggleFirstReviewerMember,
+                    getRateLabel: () => 'RM 90/h',
+                    emptyText: `No active ${getDepartmentLabel(engagement.department)} 1st Reviewers.`,
+                  },
+                  {
+                    key: 'SECOND_REVIEWER',
+                    title: '2nd Reviewer (Manager) *',
+                    staffList: availableSecondReviewerStaff,
+                    selectedIds: assignedSecondReviewerIds,
+                    onToggle: toggleSecondReviewerMember,
+                    getRateLabel: () => 'RM 90/h',
+                    emptyText: `No active ${getDepartmentLabel(engagement.department)} 2nd Reviewers.`,
+                  },
+                  {
+                    key: 'FINAL_REVIEWER',
+                    title: 'Final Reviewer (Partner) *',
+                    staffList: availableFinalReviewerStaff,
+                    selectedIds: assignedFinalReviewerIds,
+                    onToggle: toggleFinalReviewerMember,
+                    getRateLabel: () => 'RM 100/h',
+                    emptyText: `No active ${getDepartmentLabel(engagement.department)} Final Reviewers.`,
+                  },
+                ] as const
+              ).map((slot) => {
+                const count = slot.selectedIds.length;
+                return (
+                  <div
+                    key={slot.key}
+                    className={`flex flex-col rounded-md border bg-white p-3 space-y-2.5 ${
+                      count === 0 ? 'border-[#FDE68A]' : 'border-[#E2DDD5]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 border-b border-[#EFE8DD] pb-2">
+                      <span className="text-[11px] font-bold text-[#303841] leading-tight">
+                        {slot.title}
+                      </span>
+                      <span
+                        className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap ${
+                          count > 0
+                            ? 'border-[#76ABAE]/40 bg-[#76ABAE]/12 text-[#303841]'
+                            : 'border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]'
+                        }`}
+                      >
+                        {count} selected
+                      </span>
+                    </div>
+
+                    {slot.staffList.length === 0 ? (
+                      <p className="text-[11px] italic text-[#64748B] py-1">
+                        {slot.emptyText}
+                      </p>
+                    ) : (
+                      <div className="space-y-1 max-h-40 overflow-y-auto pr-0.5">
+                        {slot.staffList.map((staff) => {
+                          const checked = slot.selectedIds.includes(staff.id);
+                          return (
+                            <label
+                              key={staff.id}
+                              className={`flex items-start gap-2 rounded px-1.5 py-1 text-[11px] transition-colors ${
+                                checked ? 'bg-[#EFE8DD]/45' : 'hover:bg-[#F8F6F2]'
+                              } ${readOnly ? 'opacity-75 cursor-default' : 'cursor-pointer'}`}
+                            >
+                              <input
+                                type="checkbox"
+                                disabled={readOnly}
+                                checked={checked}
+                                onChange={() => slot.onToggle(staff.id)}
+                                className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[#303841]"
+                              />
+                              <span className="min-w-0 leading-snug text-[#303841]">
+                                <span className="font-medium">{staff.name}</span>{' '}
+                                <span className="font-mono text-[10px] text-[#64748B] whitespace-nowrap">
+                                  ({slot.getRateLabel(staff)})
+                                </span>
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+          )}
+
+          {/* Client Particulars for Letters & PDFs (Always Editable Across All Statuses & Departments) */}
+          <div className="rounded-md border border-[#E2DDD5] bg-[#F8F6F2] p-4 space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2DDD5] pb-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-xs font-bold text-[#303841]">
+                  Client Particulars (Letters &amp; Working Paper Header)
+                </p>
+                <span className="inline-flex items-center rounded border border-[#76ABAE]/45 bg-[#76ABAE]/12 px-2 py-0.5 text-[10px] font-semibold text-[#303841]">
+                  Always editable · Auto-synced
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {clientDetailsSavedAt && (
+                  <span className="inline-flex items-center gap-1 rounded border border-[#BBF7D0] bg-[#F0FDF4] px-2 py-0.5 text-[10px] font-semibold text-[#15803D]">
+                    <CheckCircle2 className="h-3 w-3" />
+                    Saved {clientDetailsSavedAt}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={handleSaveClientDetailsClick}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#303841] hover:border-[#76ABAE] hover:bg-[#F8FAFC] transition-colors"
+                >
+                  <Save className="h-3 w-3 text-[#76ABAE]" />
+                  Save Client Details
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-12">
               <div className="sm:col-span-5 space-y-3">
                 <div>
                   <label className="block text-xs font-semibold text-[#303841]">
@@ -1203,22 +1568,17 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                   </label>
                   <input
                     type="text"
-                    disabled={!access.canEditAuditLetterDetails}
                     value={engagement.client_info.registration_no || ''}
                     onChange={(e) =>
-                      onUpdateEngagement({
-                        ...engagement,
-                        client_info: {
-                          ...engagement.client_info,
-                          registration_no: e.target.value,
-                        },
+                      handleUpdateClientParticulars({
+                        registration_no: e.target.value,
                       })
                     }
                     placeholder="e.g. 201501009311 (1134643-W)"
-                    className="mt-1 w-full rounded-md border border-[#303841]/25 bg-white px-3 py-2 font-mono text-xs text-[#303841] disabled:bg-[#EFE8DD]/40"
+                    className="mt-1 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 font-mono text-xs text-[#1E293B] placeholder:text-[#94A3B8] focus:border-[#76ABAE] focus:outline-none"
                   />
-                  <p className="mt-1 text-[10px] text-[#303841]/60">
-                    Inserted as &ldquo;Company No.:&rdquo; in Proposed Audit Fee Letter.
+                  <p className="mt-1 text-[10px] text-[#64748B]">
+                    Inserted as &ldquo;Company No.:&rdquo; in Proposed Fee Letter &amp; PDF header.
                   </p>
                 </div>
 
@@ -1230,22 +1590,17 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                     type="text"
                     inputMode="numeric"
                     maxLength={4}
-                    disabled={!access.canEditAuditLetterDetails}
                     value={engagement.client_info.audit_start_year || ''}
                     onChange={(e) =>
-                      onUpdateEngagement({
-                        ...engagement,
-                        client_info: {
-                          ...engagement.client_info,
-                          audit_start_year: e.target.value.replace(/[^0-9]/g, '').slice(0, 4),
-                        },
+                      handleUpdateClientParticulars({
+                        audit_start_year: e.target.value.replace(/[^0-9]/g, '').slice(0, 4),
                       })
                     }
                     placeholder="e.g. 2019"
-                    className="mt-1 w-full rounded-md border border-[#303841]/25 bg-white px-3 py-2 font-mono text-xs tabular-nums text-[#303841] disabled:bg-[#EFE8DD]/40"
+                    className="mt-1 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 font-mono text-xs tabular-nums text-[#1E293B] placeholder:text-[#94A3B8] focus:border-[#76ABAE] focus:outline-none"
                   />
-                  <p className="mt-1 text-[10px] text-[#303841]/60">
-                    Populates &ldquo;since year [Year]&rdquo; in letter paragraph 3.
+                  <p className="mt-1 text-[10px] text-[#64748B]">
+                    Populates &ldquo;since year [Year]&rdquo; in letter paragraph 3 &amp; PDF header.
                   </p>
                 </div>
               </div>
@@ -1255,7 +1610,7 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                   <label className="block text-xs font-semibold text-[#303841]">
                     Company&apos;s Address
                   </label>
-                  <span className="text-[10px] text-[#303841]/60">
+                  <span className="text-[10px] text-[#64748B]">
                     Non-empty lines appear sequentially in the fee letter
                   </span>
                 </div>
@@ -1283,24 +1638,23 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                     },
                   ].map((field) => (
                     <div key={field.label} className="flex items-center gap-2.5">
-                      <label className="w-24 shrink-0 text-[11px] font-semibold text-[#303841]/75">
+                      <label className="w-24 shrink-0 text-[11px] font-semibold text-[#303841]/80">
                         {field.label}
                       </label>
                       <input
                         type="text"
                         aria-label={field.label}
-                        disabled={!access.canEditAuditLetterDetails}
                         value={addressLines[field.idx]}
                         onChange={(e) => handleAddressLineChange(field.idx, e.target.value)}
                         placeholder={field.placeholder}
-                        className="w-full rounded-md border border-[#303841]/25 bg-white px-3 py-1.5 text-xs text-[#303841] disabled:bg-[#EFE8DD]/40"
+                        className="w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs text-[#1E293B] placeholder:text-[#94A3B8] focus:border-[#76ABAE] focus:outline-none"
                       />
                     </div>
                   ))}
                 </div>
               </div>
             </div>
-          )}
+          </div>
         </div>
       </section>
 
@@ -3051,69 +3405,6 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
       {/* AUDIT-ONLY SETUP MODULES (Strictly Hidden for Accounts & Finance!) */}
       {isAudit && (
         <>
-          {/* Engagement Team Builder */}
-          <section className="rounded-lg border border-[#303841]/15 bg-white overflow-hidden">
-            <div className="bg-[#303841] px-6 py-3.5 text-white flex items-center justify-between">
-              <h2 className="text-sm font-bold">
-                Audit Engagement Team Builder &amp; Row-Level Access Privacy
-              </h2>
-              <span className="text-xs text-[#EFE8DD]/75">
-                Assign multiple Job PIC(s), 1st Reviewer(s), and 2nd Reviewer(s)
-              </span>
-            </div>
-            <div className="grid grid-cols-1 gap-4 p-6 md:grid-cols-3 text-xs">
-              <div className="rounded-md border border-[#EFE8DD] p-3.5 space-y-2">
-                <p className="font-bold text-[#303841]">Job PIC(s) (Executors)</p>
-                {availablePicStaff.map((staff) => (
-                  <label key={staff.id} className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      disabled={readOnly}
-                      checked={engagement.team_assignment.pic_ids.includes(staff.id)}
-                      onChange={() => toggleTeamMember('pic_ids', staff.id)}
-                      className="accent-[#303841]"
-                    />
-                    <span>
-                      {staff.name} ({staff.executor_tier})
-                    </span>
-                  </label>
-                ))}
-              </div>
-
-              <div className="rounded-md border border-[#EFE8DD] p-3.5 space-y-2">
-                <p className="font-bold text-[#303841]">1st Reviewer(s)</p>
-                {availableReviewerStaff.map((staff) => (
-                  <label key={staff.id} className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      disabled={readOnly}
-                      checked={engagement.team_assignment.first_reviewer_ids.includes(staff.id)}
-                      onChange={() => toggleTeamMember('first_reviewer_ids', staff.id)}
-                      className="accent-[#76ABAE]"
-                    />
-                    <span>{staff.name}</span>
-                  </label>
-                ))}
-              </div>
-
-              <div className="rounded-md border border-[#EFE8DD] p-3.5 space-y-2">
-                <p className="font-bold text-[#303841]">2nd Reviewer(s)</p>
-                {availableReviewerStaff.map((staff) => (
-                  <label key={staff.id} className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      disabled={readOnly}
-                      checked={engagement.team_assignment.second_reviewer_ids.includes(staff.id)}
-                      onChange={() => toggleTeamMember('second_reviewer_ids', staff.id)}
-                      className="accent-[#FF5722]"
-                    />
-                    <span>{staff.name}</span>
-                  </label>
-                ))}
-              </div>
-            </div>
-          </section>
-
           {/* Section Time Budget Planner (70% Fieldwork / 10% Reserve / 90% Cap) */}
           <section className="rounded-lg border border-[#303841]/15 bg-white overflow-hidden">
             <div className="bg-[#303841] px-6 py-3.5 text-white flex items-center justify-between">
@@ -3425,9 +3716,11 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
             </h3>
             <p className="text-xs text-[#303841]/70">
               {missingAuditFileNumber
-                ? 'Cannot submit yet: File Number is required for Audit submissions (e.g. AUD-1042 or F-208). You may still click Save Draft to keep partial progress.'
+                ? 'Cannot submit yet: Numeric File Number is required for Audit submissions (e.g. 1088 or 673). You may still click Save Draft to keep partial progress.'
                 : missingFeeCategory
                 ? 'Cannot submit yet: Please tick at least one option under "Fee Type to be Confirmed *" in Job Commencement Profile. You may still click Save Draft to keep partial progress.'
+                : missingEngagementTeam
+                ? `Cannot submit yet: Please assign all 4 mandatory Engagement Team slots (${missingTeamSlots.join(', ')}) in Job Commencement Profile. You may still Save Draft.`
                 : isOverCap
                 ? `Cannot submit yet: Planned hours (${engagement.time_budget.total_planned_hours.toFixed(
                     1
@@ -3466,16 +3759,18 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
         </section>
       )}
 
-      {/* Level 1 Audit Manager Review Box (AUDIT ONLY) */}
-      {isAudit && engagement.status === 'PENDING_LEVEL_1' && (
+      {/* Level 1 Manager Review Desk */}
+      {engagement.status === 'PENDING_LEVEL_1' && (
         <section className="rounded-xl border-2 border-[#76ABAE] border-l-[6px] bg-white overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#76ABAE]/30 bg-[#76ABAE]/15 px-4 py-1.5 text-[#303841]">
             <div>
               <h3 className="text-xs font-bold uppercase tracking-wide text-[#303841]">
-                Level 1 Audit Manager Review Desk — Ing Wang &amp; Co. (Firm No. AF-1499)
+                Level 1 {isAudit ? 'Audit ' : ''}Manager Review Desk — {firmEntity.displayWithReg}
               </h3>
               <p className="text-[11px] text-[#303841]/75">
-                Verify section hour cap compliance, independence status, and attached financial statements before routing to Partner.
+                {isAudit
+                  ? 'Verify section hour cap compliance, independence status, and attached financial statements before routing to Partner.'
+                  : 'Verify fee computation inputs, engagement scope, and supporting documents before routing to Partner.'}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -3642,12 +3937,16 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
             engagement={engagement}
             timeEntries={timeEntries}
             canReview={access.canLevel2Review}
+            canAmendConfirmedFee={access.canAmendConfirmedFee}
             isSelfApprovalBlocked={access.isSelfApprovalBlocked}
             onUpdateAiVerification={(res) =>
               onUpdateEngagement({ ...engagement, ai_verification: res })
             }
             onApproveLevel2={(payload) =>
               onLevel2Approve(engagement, payload, computePendingAmendmentsNow())
+            }
+            onReviseConfirmedFee={(payload, revReason) =>
+              onReviseConfirmedFee(engagement, payload, revReason)
             }
             onReturnLevel2={(note) =>
               onLevel2Return(engagement, note, computePendingAmendmentsNow())
@@ -3727,6 +4026,15 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                   ? new Date(engagement.approvals.partner_approved_at).toLocaleString('en-MY')
                   : '—'}
               </p>
+              {engagement.approvals.partner_revised_at && (
+                <p className="mt-1 font-mono text-[10px] font-semibold text-[#B45309]">
+                  Revised:{' '}
+                  {new Date(engagement.approvals.partner_revised_at).toLocaleString('en-MY')}
+                  {engagement.approvals.partner_revised_by_name
+                    ? ` (${engagement.approvals.partner_revised_by_name})`
+                    : ''}
+                </p>
+              )}
             </div>
           </div>
 
@@ -3744,12 +4052,16 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                       <div className="flex flex-wrap items-center gap-2">
                         <span
                           className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
-                            entry.stage === 'PENDING_LEVEL_1'
+                            entry.stage === 'POST_APPROVAL_REVISION'
+                              ? 'border border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]'
+                              : entry.stage === 'PENDING_LEVEL_1'
                               ? 'bg-[#76ABAE]/20 text-[#303841]'
                               : 'bg-[#FF5722]/15 text-[#FF5722]'
                           }`}
                         >
-                          {entry.actor_role_label}
+                          {entry.stage === 'POST_APPROVAL_REVISION'
+                            ? 'Partner Fee Revision'
+                            : entry.actor_role_label}
                         </span>
                         <span className="font-bold text-[#303841]">{entry.field_label}</span>
                       </div>
@@ -3763,6 +4075,12 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                           {entry.new_value}
                         </span>
                       </div>
+                      {entry.revision_reason && (
+                        <p className="text-[11px] text-[#B45309]">
+                          <span className="font-semibold">Revision Reason:</span>{' '}
+                          {entry.revision_reason}
+                        </p>
+                      )}
                     </div>
                     <span className="font-mono text-[10px] text-[#303841]/55 whitespace-nowrap tabular-nums">
                       {new Date(entry.timestamp).toLocaleString('en-MY')}

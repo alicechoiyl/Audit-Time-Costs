@@ -12,6 +12,7 @@ import {
 } from 'docx';
 import type { AuditEngagement, IndependenceSignOff, StaffMember } from '../types/audit';
 import { getDefaultPartner } from '../data/roster';
+import { hasEngagementRole, hasSystemRole } from './permissions';
 import { getEngagementJobReference, getSafeReferenceFilenamePart } from './rpg7';
 
 export const INDEPENDENCE_FIRM_ADDRESS = [
@@ -71,7 +72,12 @@ export function getEngagementPositionTitle(
 ): string {
   if (teamRole === 'PARTNER') return 'Audit Partner';
   if (teamRole === 'SECOND_REVIEWER') {
-    if (staff?.roles.includes('MANAGER')) return 'Audit Manager';
+    if (
+      hasEngagementRole(staff, 'SECOND_REVIEWER') ||
+      hasSystemRole(staff, 'LEVEL_1_APPROVER')
+    ) {
+      return 'Audit Manager';
+    }
     return 'Audit Supervisor (2nd Reviewer)';
   }
   if (teamRole === 'FIRST_REVIEWER') return 'Audit Supervisor';
@@ -135,9 +141,18 @@ export function buildEffectiveIndependenceDeclarations(
     pushUser(id, 'SECOND_REVIEWER');
   }
 
-  const partnerId =
-    engagement.team_assignment.partner_id || getDefaultPartner(roster)?.id;
-  pushUser(partnerId, 'PARTNER');
+  const finalReviewerIds =
+    engagement.team_assignment.final_reviewer_ids &&
+    engagement.team_assignment.final_reviewer_ids.length > 0
+      ? engagement.team_assignment.final_reviewer_ids
+      : engagement.team_assignment.partner_id
+      ? [engagement.team_assignment.partner_id]
+      : getDefaultPartner(roster, engagement.department)?.id
+      ? [getDefaultPartner(roster, engagement.department)!.id]
+      : [];
+  for (const id of finalReviewerIds) {
+    pushUser(id, 'PARTNER');
+  }
 
   // Preserve any additional already-recorded declarations not in current team arrays
   for (const decl of engagement.independence.declarations || []) {

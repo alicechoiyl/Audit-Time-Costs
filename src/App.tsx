@@ -26,6 +26,7 @@ import type {
 import {
   createAccountsFinanceSections,
   createEmpty26Sections,
+  getDefaultFirstReviewer,
   getDefaultManager,
   getDefaultPartner,
   getStoredDepartmentRoster,
@@ -41,12 +42,15 @@ import {
   calculateHourBudgetBreakdown,
   computeActiveEngagementFee,
   formatDateDisplay,
+  formatDateTimeDisplay,
   formatRM,
   getConfirmedFeeBreakdown,
   getDepartmentFirmEntity,
   getDepartmentLabel,
   getEngagementJobReference,
   getExecutorRateForTier,
+  resolveEngagementLastActivity,
+  sanitizeAuditFileNumber,
 } from './utils/rpg7';
 import {
   buildEffectiveIndependenceDeclarations,
@@ -57,8 +61,11 @@ import {
   canAccessDangerZone,
   canManageDeletedBackups,
   evaluateEngagementAccess,
+  getIdentityRoleSummary,
   getPrimaryRoleLabel,
   hasAnyRole,
+  hasEngagementRole,
+  hasSystemRole,
 } from './utils/permissions';
 import {
   createChainedAuditLog,
@@ -81,12 +88,12 @@ import {
   stripDocumentBinariesForLocalStorage,
 } from './utils/documentStorage';
 
-const STORAGE_ENGAGEMENTS_KEY = 'meridian_timecost_engagements_v4';
-const STORAGE_TIME_ENTRIES_KEY = 'meridian_timecost_entries_v4';
-const STORAGE_NOTIFICATIONS_KEY = 'meridian_timecost_notifications_v4';
-const STORAGE_SESSION_KEY = 'meridian_timecost_session_v4';
-const STORAGE_AUDIT_LOGS_KEY = 'meridian_timecost_audit_logs_v4';
-const STORAGE_DELETED_BACKUPS_KEY = 'meridian_timecost_deleted_backups_v4';
+const STORAGE_ENGAGEMENTS_KEY = 'meridian_timecost_engagements_v6';
+const STORAGE_TIME_ENTRIES_KEY = 'meridian_timecost_entries_v6';
+const STORAGE_NOTIFICATIONS_KEY = 'meridian_timecost_notifications_v6';
+const STORAGE_SESSION_KEY = 'meridian_timecost_session_v6';
+const STORAGE_AUDIT_LOGS_KEY = 'meridian_timecost_audit_logs_v6';
+const STORAGE_DELETED_BACKUPS_KEY = 'meridian_timecost_deleted_backups_v6';
 
 type NavView = 'engagements' | 'time_ledger' | 'rpg7' | 'roster';
 
@@ -105,93 +112,44 @@ export function App() {
     } catch {
       // Ignore
     }
-    return initialRoster[0]; // Default to Alice Tan (Executor L1) for instant workspace + Demo Switcher access
+    return initialRoster[0]; // Default to Lim Wei Jie (Executor L1) for instant workspace + Demo Switcher access
   });
 
   const [showAuthPortal, setShowAuthPortal] = useState(false);
 
   const [engagements, setEngagements] = useState<AuditEngagement[]>(() => {
-    const seedFileNumbers: Record<string, string> = {
-      'ENG-2026-001': 'AUD-1042',
-      'ENG-2026-002': 'AUD-1088',
-    };
-    const seedAuditStartYears: Record<string, string> = {
-      'ENG-2026-001': '2021',
-      'ENG-2026-002': '2019',
-    };
-    const seedCompanyAddresses: Record<string, string> = {
-      'ENG-2026-001': 'No. 18, Jalan Kempas Utama 2/4,\nTaman Kempas Utama,\n81200 Johor Bahru, Johor.',
-      'ENG-2026-002': 'PLO 42, Jalan Teknologi 5,\nKawasan Perindustrian Senai,\n81400 Senai, Johor.',
-    };
-    const seedDeclarationDates: Record<string, string> = {
-      'ENG-2026-001': '2026-11-20',
-      'ENG-2026-002': '2026-11-12',
-    };
     try {
       const saved = localStorage.getItem(STORAGE_ENGAGEMENTS_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) {
           return parsed.map((eng: AuditEngagement) => {
-            if (eng.department !== 'AUDIT') return eng;
             let nextEng = eng;
-            if (
-              nextEng.client_info &&
-              nextEng.client_info.file_number === undefined &&
-              seedFileNumbers[nextEng.engagement_id]
-            ) {
+            if (!nextEng.lastActivityAt) {
+              const resolved = resolveEngagementLastActivity(nextEng);
               nextEng = {
                 ...nextEng,
-                client_info: {
-                  ...nextEng.client_info,
-                  file_number: seedFileNumbers[nextEng.engagement_id],
-                },
+                lastActivityAt: resolved.timestamp || nextEng.updated_at || nextEng.created_at,
+                lastActivityLabel: nextEng.lastActivityLabel || resolved.label,
               };
             }
-            if (
-              nextEng.client_info &&
-              nextEng.client_info.audit_start_year === undefined &&
-              seedAuditStartYears[nextEng.engagement_id]
-            ) {
-              nextEng = {
-                ...nextEng,
-                client_info: {
-                  ...nextEng.client_info,
-                  audit_start_year: seedAuditStartYears[nextEng.engagement_id],
-                },
-              };
-            }
-            if (
-              nextEng.client_info &&
-              nextEng.client_info.company_address === undefined &&
-              seedCompanyAddresses[nextEng.engagement_id]
-            ) {
-              nextEng = {
-                ...nextEng,
-                client_info: {
-                  ...nextEng.client_info,
-                  company_address: seedCompanyAddresses[nextEng.engagement_id],
-                },
-              };
-            }
-            if (
-              nextEng.independence &&
-              !nextEng.independence.declaration_date &&
-              seedDeclarationDates[nextEng.engagement_id]
-            ) {
-              const declDate = seedDeclarationDates[nextEng.engagement_id];
-              nextEng = {
-                ...nextEng,
-                independence: {
-                  ...nextEng.independence,
-                  declaration_date: declDate,
-                  declarations: (nextEng.independence.declarations || []).map((d) =>
-                    d.status === 'CONFIRMED' && !d.declaration_date
-                      ? { ...d, declaration_date: declDate }
-                      : d
-                  ),
-                },
-              };
+            if (nextEng.department !== 'AUDIT') return nextEng;
+            if (nextEng.client_info?.file_number) {
+              const legacyYearFirst = nextEng.client_info.file_number
+                .trim()
+                .match(/^AUD-\d{4}-(\d+)$/i);
+              const normalizedFileNo = legacyYearFirst
+                ? legacyYearFirst[1]
+                : sanitizeAuditFileNumber(nextEng.client_info.file_number);
+              if (normalizedFileNo !== nextEng.client_info.file_number) {
+                nextEng = {
+                  ...nextEng,
+                  client_info: {
+                    ...nextEng.client_info,
+                    file_number: normalizedFileNo,
+                  },
+                };
+              }
             }
             const rate =
               nextEng.time_budget?.charge_out_rate ||
@@ -276,7 +234,14 @@ export function App() {
   });
 
   const [activeNav, setActiveNav] = useState<NavView>('engagements');
-  const [selectedEngagementId, setSelectedEngagementId] = useState<string | null>(null);
+  const [selectedEngagementId, setSelectedEngagementId] = useState<string | null>(() => {
+    try {
+      const param = new URLSearchParams(window.location.search).get('engagement');
+      return param ? param.trim() : null;
+    } catch {
+      return null;
+    }
+  });
   const [isOutboxOpen, setIsOutboxOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState('');
@@ -314,6 +279,41 @@ export function App() {
       // Ignore
     }
   }, [currentUser]);
+
+  // Sync ?engagement= query parameter with selectedEngagementId and listen for back/forward URL navigation
+  useEffect(() => {
+    try {
+      const url = new URL(window.location.href);
+      if (selectedEngagementId) {
+        url.searchParams.set('engagement', selectedEngagementId);
+      } else {
+        url.searchParams.delete('engagement');
+      }
+      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+    } catch {
+      // Ignore history API restrictions in sandboxed iframes
+    }
+  }, [selectedEngagementId]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      try {
+        const param = new URLSearchParams(window.location.search).get('engagement');
+        setSelectedEngagementId(param ? param.trim() : null);
+      } catch {
+        setSelectedEngagementId(null);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  // Automatically leave Staff & Admin view if active user loses or does not hold System Admin role
+  useEffect(() => {
+    if (activeNav === 'roster' && !hasSystemRole(currentUser, 'SYSTEM_ADMIN')) {
+      setActiveNav('engagements');
+    }
+  }, [activeNav, currentUser]);
 
   useEffect(() => {
     let active = true;
@@ -402,7 +402,25 @@ export function App() {
 
   const handleUpdateEngagement = (updated: AuditEngagement) => {
     setEngagements((prev) =>
-      prev.map((e) => (e.engagement_id === updated.engagement_id ? updated : e))
+      prev.map((e) => {
+        if (e.engagement_id !== updated.engagement_id) return e;
+        const isEditablePrepStatus =
+          updated.status === 'DRAFT' ||
+          updated.status === 'RETURNED_BY_LEVEL_1' ||
+          updated.status === 'RETURNED_BY_LEVEL_2';
+        const hasExplicitNewActivity =
+          Boolean(updated.lastActivityAt) && updated.lastActivityAt !== e.lastActivityAt;
+        if (isEditablePrepStatus && !hasExplicitNewActivity) {
+          const now = new Date().toISOString();
+          return {
+            ...updated,
+            updated_at: now,
+            lastActivityAt: now,
+            lastActivityLabel: 'Draft Saved',
+          };
+        }
+        return updated;
+      })
     );
   };
 
@@ -467,6 +485,9 @@ export function App() {
     const target = roster.find((s) => s.id === staffId);
     if (!target) return;
     setCurrentUser(target);
+    if (activeNav === 'roster' && !hasSystemRole(target, 'SYSTEM_ADMIN')) {
+      setActiveNav('engagements');
+    }
     if (selectedEngagementId) {
       const currentEng = engagements.find((e) => e.engagement_id === selectedEngagementId);
       if (!currentEng || !evaluateEngagementAccess(target, currentEng).canView) {
@@ -478,31 +499,53 @@ export function App() {
         `${target.name} is currently LOCKED (5/5 failed attempts). Switch to System Admin to unlock ID.`
       );
     } else {
-      showToast(`Switched preview identity to ${target.name} (${getPrimaryRoleLabel(target)}).`);
+      showToast(`Switched preview identity to ${target.name} (${getIdentityRoleSummary(target)}).`);
     }
   };
 
   const handleCreateNewEngagement = (dept: Department) => {
     const prefix = dept === 'AUDIT' ? 'ENG' : dept === 'ACCOUNTS' ? 'ACC' : 'FIN';
     const maxExistingNum = engagements.reduce((max, item) => {
-      const match = item.engagement_id.match(/(\d+)$/);
-      const num = match ? parseInt(match[1], 10) : 0;
+      const audMatch = item.engagement_id.match(/^AUD-(\d+)-\d{4}$/i);
+      const stdMatch = item.engagement_id.match(/^(?:ENG|ACC|FIN)-\d{4}-(\d+)$/i);
+      const num = audMatch
+        ? parseInt(audMatch[1], 10)
+        : stdMatch
+        ? parseInt(stdMatch[1], 10)
+        : 0;
       return num > max ? num : max;
     }, 0);
     const nextNum = Math.max(engagements.length, maxExistingNum) + 1;
     const newId = `${prefix}-2026-${String(nextNum).padStart(3, '0')}`;
     const sections =
       dept === 'AUDIT' ? createEmpty26Sections() : createAccountsFinanceSections(dept);
-    const mgr = getDefaultManager(roster);
-    const partner = getDefaultPartner(roster);
-    const rate = getExecutorRateForTier(currentUser.executor_tier);
 
+    const isAuditDept = dept === 'AUDIT';
+    const leadExecutor = isAuditDept
+      ? hasEngagementRole(currentUser, 'EXECUTOR') && currentUser.departments.includes(dept)
+        ? currentUser
+        : roster.find(
+            (s) =>
+              s.is_active &&
+              !s.is_locked &&
+              s.departments.includes(dept) &&
+              hasEngagementRole(s, 'EXECUTOR')
+          ) || currentUser
+      : currentUser;
+    const firstReviewer = isAuditDept ? getDefaultFirstReviewer(roster, dept) : undefined;
+    const secondReviewer = isAuditDept ? getDefaultManager(roster, dept) : undefined;
+    const finalReviewer = isAuditDept ? getDefaultPartner(roster, dept) : undefined;
+    const rate = getExecutorRateForTier(leadExecutor.executor_tier);
+
+    const now = new Date().toISOString();
     const created: AuditEngagement = {
       engagement_id: newId,
       department: dept,
       status: 'DRAFT',
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
+      created_at: now,
+      updated_at: now,
+      lastActivityAt: now,
+      lastActivityLabel: 'Created',
       created_by_id: currentUser.id,
       client_info: {
         ...(dept === 'AUDIT'
@@ -526,22 +569,17 @@ export function App() {
         industry: INDUSTRY_OPTIONS[0],
       },
       team_assignment: {
-        pic_ids: [currentUser.id],
-        first_reviewer_ids:
-          dept === 'AUDIT'
-            ? roster
-                .filter((s) => s.roles.includes('REVIEWER') && s.is_active)
-                .slice(0, 1)
-                .map((s) => s.id)
-            : [],
-        second_reviewer_ids: dept === 'AUDIT' && mgr ? [mgr.id] : [],
-        manager_id: dept === 'AUDIT' ? mgr?.id || '' : '',
-        manager_name: dept === 'AUDIT' ? mgr?.name || 'Audit Manager' : `Bypassed (${getDepartmentLabel(dept)})`,
-        partner_id: partner?.id || '',
-        partner_name: partner?.name || 'Managing Partner',
-        lead_pic_id: currentUser.id,
-        lead_pic_name: currentUser.name,
-        lead_pic_email: currentUser.email,
+        pic_ids: isAuditDept && leadExecutor ? [leadExecutor.id] : [currentUser.id],
+        first_reviewer_ids: isAuditDept && firstReviewer ? [firstReviewer.id] : [],
+        second_reviewer_ids: isAuditDept && secondReviewer ? [secondReviewer.id] : [],
+        final_reviewer_ids: isAuditDept && finalReviewer ? [finalReviewer.id] : [],
+        manager_id: isAuditDept ? secondReviewer?.id || '' : '',
+        manager_name: isAuditDept ? secondReviewer?.name || '' : '',
+        partner_id: isAuditDept ? finalReviewer?.id || '' : '',
+        partner_name: isAuditDept ? finalReviewer?.name || '' : '',
+        lead_pic_id: leadExecutor?.id || currentUser.id,
+        lead_pic_name: leadExecutor?.name || currentUser.name,
+        lead_pic_email: leadExecutor?.email || currentUser.email,
       },
       financials: {
         cy_revenue: 0,
@@ -602,7 +640,7 @@ export function App() {
         milestone_items: [],
       },
       time_budget: {
-        executor_tier: currentUser.executor_tier || 'L1',
+        executor_tier: leadExecutor.executor_tier || 'L1',
         charge_out_rate: rate,
         active_engagement_fee: 0,
         total_allowable_hours: 0,
@@ -678,6 +716,8 @@ export function App() {
     const saved: AuditEngagement = {
       ...eng,
       updated_at: now,
+      lastActivityAt: now,
+      lastActivityLabel: 'Draft Saved',
     };
     handleUpdateEngagement(saved);
     const clientLabel = saved.client_info.client_name?.trim() || 'Untitled New Engagement';
@@ -711,13 +751,16 @@ export function App() {
       ? buildEffectiveIndependenceDeclarations(eng, roster)
       : eng.independence.declarations || [];
 
+    const now = new Date().toISOString();
     const updated: AuditEngagement = {
       ...eng,
       status: nextStatus,
-      updated_at: new Date().toISOString(),
+      updated_at: now,
+      lastActivityAt: now,
+      lastActivityLabel: 'Submitted',
       independence: isAudit
         ? {
-            generated_at: eng.independence.generated_at || new Date().toISOString(),
+            generated_at: eng.independence.generated_at || now,
             declarations: nextDeclarations,
           }
         : eng.independence,
@@ -727,7 +770,7 @@ export function App() {
         submitted_by_name: currentUser.name,
         submitted_by_tier_label: `Executor ${currentUser.executor_tier} (RM ${rate}/hr)`,
         submitted_by_rate: rate,
-        submitted_at: new Date().toISOString(),
+        submitted_at: now,
         last_return_note: '',
         last_returned_by: '',
       },
@@ -741,7 +784,13 @@ export function App() {
     // Notify Level 1 or Level 2 approvers
     const entity = getDepartmentFirmEntity(eng.department);
     if (nextStatus === 'PENDING_LEVEL_1') {
-      const managers = roster.filter((s) => s.roles.includes('MANAGER') && s.is_active);
+      const managers = roster.filter(
+        (s) =>
+          hasSystemRole(s, 'LEVEL_1_APPROVER') &&
+          s.is_active &&
+          !s.is_locked &&
+          s.departments.includes(eng.department)
+      );
       pushNotification({
         engagement_id: eng.engagement_id,
         client_name: eng.client_info.client_name,
@@ -802,7 +851,13 @@ export function App() {
       });
       showToast(`Submitted ${eng.client_info.client_name} to Level 1 Manager & sent Independence emails.`);
     } else {
-      const partners = roster.filter((s) => s.roles.includes('PARTNER') && s.is_active);
+      const partners = roster.filter(
+        (s) =>
+          hasSystemRole(s, 'LEVEL_2_APPROVER') &&
+          s.is_active &&
+          !s.is_locked &&
+          s.departments.includes(eng.department)
+      );
       pushNotification({
         engagement_id: eng.engagement_id,
         client_name: eng.client_info.client_name,
@@ -860,6 +915,8 @@ export function App() {
     const updated: AuditEngagement = {
       ...targetEng,
       updated_at: now,
+      lastActivityAt: now,
+      lastActivityLabel: 'Independence E-Signed',
       independence: {
         generated_at: targetEng.independence.generated_at || now,
         declaration_date: targetEng.independence.declaration_date || effectiveDeclDate,
@@ -894,6 +951,8 @@ export function App() {
     const updated: AuditEngagement = {
       ...eng,
       updated_at: now,
+      lastActivityAt: now,
+      lastActivityLabel: 'Field Amended',
       amendment_history: [...(eng.amendment_history || []), ...entries],
     };
     handleUpdateEngagement(updated);
@@ -933,6 +992,8 @@ export function App() {
       ...eng,
       status: 'PENDING_LEVEL_2',
       updated_at: now,
+      lastActivityAt: now,
+      lastActivityLabel: 'L1 Approved',
       amendment_history: mergedAmendments,
       approvals: {
         ...eng.approvals,
@@ -966,7 +1027,13 @@ export function App() {
       });
     }
 
-    const partners = roster.filter((s) => s.roles.includes('PARTNER') && s.is_active);
+    const partners = roster.filter(
+      (s) =>
+        hasSystemRole(s, 'LEVEL_2_APPROVER') &&
+        s.is_active &&
+        !s.is_locked &&
+        s.departments.includes(eng.department)
+    );
     const l1Entity = getDepartmentFirmEntity(eng.department);
     pushNotification({
       engagement_id: eng.engagement_id,
@@ -1011,6 +1078,8 @@ export function App() {
       ...eng,
       status: 'RETURNED_BY_LEVEL_1',
       updated_at: now,
+      lastActivityAt: now,
+      lastActivityLabel: 'Returned',
       amendment_history: mergedAmendments,
       approvals: {
         ...eng.approvals,
@@ -1096,6 +1165,8 @@ export function App() {
       ...eng,
       status: 'APPROVED_COMPLETED',
       updated_at: now,
+      lastActivityAt: now,
+      lastActivityLabel: 'L2 Approved',
       amendment_history: mergedAmendments,
       approvals: {
         ...eng.approvals,
@@ -1182,7 +1253,9 @@ export function App() {
               ...(eng.team_assignment.manager_id ? [eng.team_assignment.manager_id] : []),
             ])
           )
-        : eng.team_assignment.pic_ids;
+        : eng.team_assignment.pic_ids.length > 0
+        ? eng.team_assignment.pic_ids
+        : [eng.approvals.submitted_by_id || eng.created_by_id].filter(Boolean);
 
     const auditTeamRecipientLabels =
       eng.department === 'AUDIT'
@@ -1230,6 +1303,205 @@ export function App() {
     showToast(`Finalized Level 2 Approval for ${eng.client_info.client_name}.`);
   };
 
+  const handleReviseConfirmedFee = (
+    eng: AuditEngagement,
+    payload: PartnerFeeDecisionPayload,
+    revisionReason: string
+  ) => {
+    const trimmedReason = revisionReason.trim();
+    if (
+      !hasSystemRole(currentUser, 'LEVEL_2_APPROVER') ||
+      !currentUser.departments.includes(eng.department) ||
+      eng.status !== 'APPROVED_COMPLETED' ||
+      !trimmedReason
+    ) {
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const formattedTs = formatDateTimeDisplay(now);
+    const beforeBreakdown = getConfirmedFeeBreakdown(eng);
+    const beforeRationale = (eng.approvals.fee_variance_reason || '').trim();
+
+    const legacyPrimaryFee =
+      payload.cyAuditStatus === 'CONFIRMED' && payload.cyAuditFee !== null
+        ? payload.cyAuditFee
+        : payload.cyCompilationStatus === 'CONFIRMED' && payload.cyCompilationFee !== null
+        ? payload.cyCompilationFee
+        : payload.cyAuditFee !== null
+        ? payload.cyAuditFee
+        : payload.cyCompilationFee !== null
+        ? payload.cyCompilationFee
+        : null;
+
+    const updatedWithApprovals: AuditEngagement = {
+      ...eng,
+      status: 'APPROVED_COMPLETED',
+      updated_at: now,
+      lastActivityAt: now,
+      lastActivityLabel: 'Fee Amended',
+      approvals: {
+        ...eng.approvals,
+        partner_approved: true,
+        partner_approver_id: eng.approvals.partner_approver_id || currentUser.id,
+        partner_approver_name: eng.approvals.partner_approver_name || currentUser.name,
+        partner_approved_at: eng.approvals.partner_approved_at || now,
+        partner_revised_at: now,
+        partner_revised_by_id: currentUser.id,
+        partner_revised_by_name: currentUser.name,
+        partner_revision_reason: trimmedReason,
+        decided_cy_audit_fee:
+          payload.cyAuditStatus === 'CONFIRMED' ? payload.cyAuditFee : legacyPrimaryFee,
+        decided_cy_audit_status: payload.cyAuditStatus,
+        decided_cy_audit_range_min:
+          payload.cyAuditStatus === 'RANGE' ? payload.cyAuditRangeMin ?? null : null,
+        decided_cy_audit_range_max:
+          payload.cyAuditStatus === 'RANGE' ? payload.cyAuditRangeMax ?? null : null,
+        decided_cy_audit_source: payload.cyAuditSource,
+        decided_cy_compilation_fee:
+          payload.cyCompilationStatus === 'CONFIRMED' ? payload.cyCompilationFee : null,
+        decided_cy_compilation_status: payload.cyCompilationStatus,
+        decided_cy_compilation_range_min:
+          payload.cyCompilationStatus === 'RANGE' ? payload.cyCompilationRangeMin ?? null : null,
+        decided_cy_compilation_range_max:
+          payload.cyCompilationStatus === 'RANGE' ? payload.cyCompilationRangeMax ?? null : null,
+        decided_cy_compilation_source: payload.cyCompilationSource,
+        decided_mbrs_fee: payload.mbrsStatus === 'CONFIRMED' ? payload.mbrsFee : 0,
+        decided_mbrs_status: payload.mbrsStatus,
+        decided_mbrs_range_min:
+          payload.mbrsStatus === 'RANGE' ? payload.mbrsRangeMin ?? null : null,
+        decided_mbrs_range_max:
+          payload.mbrsStatus === 'RANGE' ? payload.mbrsRangeMax ?? null : null,
+        decided_mbrs_source: payload.mbrsSource,
+        decided_tax_fee: payload.taxStatus === 'CONFIRMED' ? payload.taxFee : 0,
+        decided_tax_status: payload.taxStatus,
+        decided_tax_range_min:
+          payload.taxStatus === 'RANGE' ? payload.taxRangeMin ?? null : null,
+        decided_tax_range_max:
+          payload.taxStatus === 'RANGE' ? payload.taxRangeMax ?? null : null,
+        decided_tax_source: payload.taxSource,
+        decided_mitrs_fee: payload.mitrsStatus === 'CONFIRMED' ? payload.mitrsFee : 0,
+        decided_mitrs_status: payload.mitrsStatus,
+        decided_mitrs_range_min:
+          payload.mitrsStatus === 'RANGE' ? payload.mitrsRangeMin ?? null : null,
+        decided_mitrs_range_max:
+          payload.mitrsStatus === 'RANGE' ? payload.mitrsRangeMax ?? null : null,
+        decided_mitrs_source: payload.mitrsSource,
+        fee_variance_reason: payload.varianceReason,
+      },
+    };
+
+    const rate =
+      eng.time_budget?.charge_out_rate ||
+      getExecutorRateForTier(eng.time_budget?.executor_tier);
+    const activeFee = computeActiveEngagementFee(updatedWithApprovals);
+    const hourBreakdown = calculateHourBudgetBreakdown(activeFee, rate);
+
+    const afterBreakdown = getConfirmedFeeBreakdown(updatedWithApprovals);
+    const beforeItemsByCategory = new Map(
+      beforeBreakdown.items.map((item) => [item.category, item])
+    );
+
+    const revisionEntries: ApproverAmendmentEntry[] = [];
+    afterBreakdown.items.forEach((afterItem, idx) => {
+      const beforeItem = beforeItemsByCategory.get(afterItem.category);
+      const oldText = beforeItem ? beforeItem.displayText : '—';
+      const newText = afterItem.displayText;
+      const oldSource = beforeItem?.sourceLabel || '';
+      const newSource = afterItem.sourceLabel || '';
+
+      if (oldText !== newText || oldSource !== newSource) {
+        const displayOld =
+          oldText === newText && oldSource !== newSource
+            ? `${oldText} (${oldSource || 'Manual'})`
+            : oldText;
+        const displayNew =
+          oldText === newText && oldSource !== newSource
+            ? `${newText} (${newSource || 'Manual'})`
+            : newText;
+
+        revisionEntries.push({
+          id: `AMEND-REV-${Date.now()}-${idx}-${Math.random().toString(16).slice(2, 6)}`,
+          timestamp: now,
+          actor_id: currentUser.id,
+          actor_name: currentUser.name,
+          actor_role_label: 'Level 2 Partner',
+          stage: 'POST_APPROVAL_REVISION',
+          field_label: `Confirmed ${afterItem.label}`,
+          old_value: displayOld,
+          new_value: displayNew,
+          revision_reason: trimmedReason,
+          summary: `Revised by ${currentUser.name} (Level 2 Partner) on ${formattedTs}: Confirmed ${afterItem.label} changed from ${displayOld} to ${displayNew} (Reason: ${trimmedReason})`,
+        });
+      }
+    });
+
+    const afterRationale = (payload.varianceReason || '').trim();
+    if (beforeRationale !== afterRationale) {
+      revisionEntries.push({
+        id: `AMEND-REV-NOTES-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+        timestamp: now,
+        actor_id: currentUser.id,
+        actor_name: currentUser.name,
+        actor_role_label: 'Level 2 Partner',
+        stage: 'POST_APPROVAL_REVISION',
+        field_label: 'Partner Fee Justification / Variance Rationale',
+        old_value: beforeRationale || '—',
+        new_value: afterRationale || '—',
+        revision_reason: trimmedReason,
+        summary: `Revised by ${currentUser.name} (Level 2 Partner) on ${formattedTs}: Partner Fee Justification updated (Reason: ${trimmedReason})`,
+      });
+    }
+
+    if (revisionEntries.length === 0) {
+      revisionEntries.push({
+        id: `AMEND-REV-RECONFIRM-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+        timestamp: now,
+        actor_id: currentUser.id,
+        actor_name: currentUser.name,
+        actor_role_label: 'Level 2 Partner',
+        stage: 'POST_APPROVAL_REVISION',
+        field_label: 'Confirmed Fee Review',
+        old_value: beforeBreakdown.totalConfirmedDisplay,
+        new_value: afterBreakdown.totalConfirmedDisplay,
+        revision_reason: trimmedReason,
+        summary: `Re-confirmed by ${currentUser.name} (Level 2 Partner) on ${formattedTs} without fee amount changes (Reason: ${trimmedReason})`,
+      });
+    }
+
+    const updated: AuditEngagement = {
+      ...updatedWithApprovals,
+      amendment_history: [...(eng.amendment_history || []), ...revisionEntries],
+      time_budget: {
+        ...eng.time_budget,
+        charge_out_rate: rate,
+        active_engagement_fee: activeFee,
+        total_allowable_hours: hourBreakdown.totalAllowableHours,
+        clear_review_reserve_hours: hourBreakdown.clearReviewReserveHours,
+        allowed_hours_cap: hourBreakdown.plannableSectionCapHours,
+      },
+    };
+
+    handleUpdateEngagement(updated);
+
+    appendAuditLog({
+      actorId: currentUser.id,
+      actorName: currentUser.name,
+      actorRole: currentUser.roles.join(', '),
+      action: 'LEVEL_2_FEE_REVISED',
+      entityType: 'ENGAGEMENT',
+      entityId: eng.engagement_id,
+      clientName: eng.client_info.client_name,
+      summary: `Partner revised confirmed fee for ${getEngagementJobReference(eng)} · ${revisionEntries
+        .map((e) => `${e.field_label} (${e.old_value} → ${e.new_value})`)
+        .join('; ')} · Total ${afterBreakdown.totalConfirmedDisplay} · Reason: ${trimmedReason}`,
+    });
+
+    showToast(
+      `Revised & re-locked confirmed fee for ${eng.client_info.client_name} (${afterBreakdown.totalConfirmedDisplay}).`
+    );
+  };
+
   const handleLevel2Return = (
     eng: AuditEngagement,
     note: string,
@@ -1244,6 +1516,8 @@ export function App() {
       ...eng,
       status: 'RETURNED_BY_LEVEL_2',
       updated_at: now,
+      lastActivityAt: now,
+      lastActivityLabel: 'Returned',
       amendment_history: mergedAmendments,
       approvals: {
         ...eng.approvals,
@@ -1280,8 +1554,13 @@ export function App() {
       client_name: eng.client_info.client_name,
       department: eng.department,
       trigger_event: 'RETURNED_BY_LEVEL_2',
-      recipient_ids: eng.team_assignment.pic_ids,
-      recipient_labels: [eng.team_assignment.lead_pic_name],
+      recipient_ids:
+        eng.team_assignment.pic_ids.length > 0
+          ? eng.team_assignment.pic_ids
+          : [eng.approvals.submitted_by_id || eng.created_by_id].filter(Boolean),
+      recipient_labels: [
+        eng.approvals.submitted_by_name || eng.team_assignment.lead_pic_name || 'Submitter',
+      ],
       title: `[${retL2Entity.displayWithReg}] Returned by Level 2 Partner — ${eng.client_info.client_name}`,
       message: `${currentUser.name} returned the job: "${note}". Resubmission routes directly back to Partner (Level 2).`,
       details: [
@@ -1331,9 +1610,12 @@ export function App() {
       return { ...m, actual_date: date };
     });
 
+    const now = new Date().toISOString();
     handleUpdateEngagement({
       ...eng,
-      updated_at: new Date().toISOString(),
+      updated_at: now,
+      lastActivityAt: now,
+      lastActivityLabel: 'Milestone Updated',
       schedule: { ...eng.schedule, milestone_items: updatedSteps },
     });
 
@@ -1747,10 +2029,13 @@ export function App() {
       // Local immutable fallback
     }
 
+    const restoredAt = new Date().toISOString();
     const restoredEngagement: AuditEngagement = {
       ...backup.engagement_snapshot,
       status: backup.previous_status,
-      updated_at: new Date().toISOString(),
+      updated_at: restoredAt,
+      lastActivityAt: restoredAt,
+      lastActivityLabel: 'Restored',
     };
 
     setEngagements((prev) => [
@@ -2044,11 +2329,14 @@ export function App() {
       clearPartnerAuthFailures();
     }
 
+    const resetAt = new Date().toISOString();
     const resetSections = eng.time_budget.sections.map((s) => ({ ...s, planned_hours: 0 }));
     handleUpdateEngagement({
       ...eng,
       status: 'DRAFT',
-      updated_at: new Date().toISOString(),
+      updated_at: resetAt,
+      lastActivityAt: resetAt,
+      lastActivityLabel: 'Hours Reset',
       time_budget: {
         ...eng.time_budget,
         total_planned_hours: 0,
@@ -2229,21 +2517,23 @@ export function App() {
                   <Calculator className="h-3.5 w-3.5" />
                   MIA RPG 7
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveNav('roster');
-                    setSelectedEngagementId(null);
-                  }}
-                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 whitespace-nowrap transition-colors ${
-                    activeNav === 'roster'
-                      ? 'bg-[#76ABAE] text-[#303841]'
-                      : 'text-[#EFE8DD]/85 hover:bg-white/10'
-                  }`}
-                >
-                  <Users className="h-3.5 w-3.5" />
-                  Staff &amp; Admin
-                </button>
+                {hasSystemRole(currentUser, 'SYSTEM_ADMIN') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveNav('roster');
+                      setSelectedEngagementId(null);
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 whitespace-nowrap transition-colors ${
+                      activeNav === 'roster'
+                        ? 'bg-[#76ABAE] text-[#303841]'
+                        : 'text-[#EFE8DD]/85 hover:bg-white/10'
+                    }`}
+                  >
+                    <Users className="h-3.5 w-3.5" />
+                    Staff &amp; Admin
+                  </button>
+                )}
               </nav>
             </div>
 
@@ -2257,16 +2547,16 @@ export function App() {
                   aria-label="Demo User & Role Switcher"
                   value={currentUser.id}
                   onChange={(e) => handleDemoUserSwitch(e.target.value)}
-                  className="bg-transparent text-xs font-semibold text-white focus:outline-none max-w-[230px]"
+                  className="bg-transparent text-xs font-semibold text-white focus:outline-none max-w-[300px]"
                 >
                   {roster.map((staff) => (
                     <option key={staff.id} value={staff.id} className="bg-[#303841] text-white">
-                      {staff.name} — {getPrimaryRoleLabel(staff)}
+                      {staff.name} — {getIdentityRoleSummary(staff)}
                       {staff.is_locked ? ' [LOCKED]' : !staff.is_active ? ' [INACTIVE]' : ''}
                     </option>
                   ))}
                 </select>
-                {hasAnyRole(currentUser, ['PARTNER']) && (
+                {hasSystemRole(currentUser, 'LEVEL_2_APPROVER') && (
                   <span
                     title={
                       currentUser.is_locked
@@ -2343,7 +2633,7 @@ export function App() {
                 >
                   {roster.map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.name} — {getPrimaryRoleLabel(s)}
+                      {s.name} — {getIdentityRoleSummary(s)}
                     </option>
                   ))}
                 </select>
@@ -2382,17 +2672,19 @@ export function App() {
                 >
                   MIA RPG 7
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveNav('roster');
-                    setSelectedEngagementId(null);
-                    setMobileMenuOpen(false);
-                  }}
-                  className="rounded bg-white/10 px-3 py-1.5 font-semibold"
-                >
-                  Staff &amp; Admin
-                </button>
+                {hasSystemRole(currentUser, 'SYSTEM_ADMIN') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveNav('roster');
+                      setSelectedEngagementId(null);
+                      setMobileMenuOpen(false);
+                    }}
+                    className="rounded bg-white/10 px-3 py-1.5 font-semibold"
+                  >
+                    Staff &amp; Admin
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -2404,7 +2696,7 @@ export function App() {
         <div className="no-print bg-[#FF5722] text-white text-xs px-4 py-2.5 text-center font-semibold flex items-center justify-center gap-2">
           <Lock className="h-3.5 w-3.5" />
           <span>
-            {currentUser.name} is {currentUser.is_locked ? 'LOCKED (5 failed login attempts)' : 'NON-ACTIVE'}. Switch to System Admin (Hafizuddin Razak) in Staff &amp; Admin to unlock ID.
+            {currentUser.name} is {currentUser.is_locked ? 'LOCKED (5 failed login attempts)' : 'NON-ACTIVE'}. Switch to System Admin (Hafiz Rahman) in Staff &amp; Admin to unlock ID.
           </span>
         </div>
       )}
@@ -2418,7 +2710,31 @@ export function App() {
 
       {/* Main Content */}
       <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6">
-        {selectedAllowed ? (
+        {selectedEngagementId && !selectedAllowed ? (
+          <div className="mx-auto max-w-xl rounded-lg border border-[#FECACA] bg-white p-8 text-center space-y-4">
+            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-[#FEF2F2] text-[#B91C1C]">
+              <Lock className="h-5 w-5" />
+            </div>
+            <div className="space-y-1.5">
+              <h1 className="text-lg font-bold text-[#303841]">
+                Access Restricted · Unauthorized Engagement
+              </h1>
+              <p className="text-xs text-[#303841]/75">
+                You are not assigned to this engagement&apos;s team and do not hold a relevant System Role for this submission.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedEngagementId(null);
+                setActiveNav('engagements');
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#303841] px-4 py-2 text-xs font-semibold text-white hover:bg-[#232a31]"
+            >
+              Return to Accessible Engagements
+            </button>
+          </div>
+        ) : selectedAllowed ? (
           <EngagementWorkspace
             engagement={selectedAllowed}
             approverBaseline={
@@ -2440,6 +2756,7 @@ export function App() {
             onLevel1Approve={handleLevel1Approve}
             onLevel1Return={handleLevel1Return}
             onLevel2Approve={handleLevel2Approve}
+            onReviseConfirmedFee={handleReviseConfirmedFee}
             onLevel2Return={handleLevel2Return}
             onUpdateExtension={handleUpdateExtension}
             onOpenIndependenceModal={(id, targetUid) =>
@@ -2463,12 +2780,16 @@ export function App() {
               showToast(`Generated ${filename}`);
             }}
             onToggleWorkCompleted={(eng, completed) => {
+              const now = new Date().toISOString();
               handleUpdateEngagement({
                 ...eng,
+                updated_at: now,
+                lastActivityAt: now,
+                lastActivityLabel: completed ? 'Work Completed' : 'Reopened',
                 approvals: {
                   ...eng.approvals,
                   audit_admin_work_completed: completed,
-                  audit_admin_completed_at: completed ? new Date().toISOString() : '',
+                  audit_admin_completed_at: completed ? now : '',
                   audit_admin_completed_by: completed ? currentUser.name : '',
                 },
               });
@@ -2499,7 +2820,20 @@ export function App() {
             engagements={engagements}
             timeEntries={timeEntries}
             onAddTimeEntry={(entry) => {
+              const activityTs = entry.created_at || new Date().toISOString();
               setTimeEntries((prev) => [entry, ...prev]);
+              setEngagements((prev) =>
+                prev.map((eng) =>
+                  eng.engagement_id === entry.engagement_id
+                    ? {
+                        ...eng,
+                        updated_at: activityTs,
+                        lastActivityAt: activityTs,
+                        lastActivityLabel: 'Time Logged',
+                      }
+                    : eng
+                )
+              );
               appendAuditLog({
                 actorId: currentUser.id,
                 actorName: currentUser.name,
@@ -2521,7 +2855,7 @@ export function App() {
           />
         ) : activeNav === 'rpg7' ? (
           <Rpg7ReferenceView />
-        ) : activeNav === 'roster' ? (
+        ) : activeNav === 'roster' && hasSystemRole(currentUser, 'SYSTEM_ADMIN') ? (
           <RosterView
             currentUser={currentUser}
             auditLogs={auditLogs}

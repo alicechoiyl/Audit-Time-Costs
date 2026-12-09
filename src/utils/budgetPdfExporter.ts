@@ -7,6 +7,7 @@ import type {
   TimeCostEntry,
 } from '../types/audit';
 import { getStoredDepartmentRoster } from '../data/roster';
+import { getMaterialAmendments } from './approverAmendments';
 import {
   ACTING_CAPACITY_RATES,
   calculateFinancialVariance,
@@ -402,7 +403,9 @@ export function getStageGatedSignatureBoxes(
       ? 'Partner · Level 2 Final'
       : 'Partner · Level 2 Final',
     timestampLine: isLevel2Signed
-      ? engagement.approvals.partner_approved_at
+      ? engagement.approvals.partner_revised_at
+        ? `Revised: ${formatDateTimeDisplay(engagement.approvals.partner_revised_at)}`
+        : engagement.approvals.partner_approved_at
         ? formatDateTimeDisplay(engagement.approvals.partner_approved_at)
         : 'Approved'
       : isReturned
@@ -431,13 +434,25 @@ export function getEngagementTeamLabels(engagement: AuditEngagement) {
   const managerLabel =
     engagement.approvals.manager_approver_name ||
     ta.manager_name ||
-    roster.find((s) => s.roles.includes('MANAGER') && s.is_active)?.name ||
+    secondRevLabel ||
+    roster.find(
+      (s) =>
+        s.is_active &&
+        (s.system_roles.includes('LEVEL_1_APPROVER') ||
+          s.engagement_roles.includes('SECOND_REVIEWER'))
+    )?.name ||
     'Audit Manager';
 
   const partnerLabel =
     engagement.approvals.partner_approver_name ||
     ta.partner_name ||
-    roster.find((s) => s.roles.includes('PARTNER') && s.is_active)?.name ||
+    resolveList(ta.final_reviewer_ids || []) ||
+    roster.find(
+      (s) =>
+        s.is_active &&
+        (s.engagement_roles.includes('FINAL_REVIEWER') ||
+          s.system_roles.includes('LEVEL_2_APPROVER'))
+    )?.name ||
     'Managing Partner';
 
   return { picLabel, firstRevLabel, secondRevLabel, managerLabel, partnerLabel };
@@ -702,7 +717,7 @@ function drawCompactAuthorizationAndAmendments(
   const isAudit = engagement.department === 'AUDIT';
 
   const sigBoxes = getStageGatedSignatureBoxes(engagement);
-  const amendmentCount = (engagement.amendment_history || []).length;
+  const amendmentCount = getMaterialAmendments(engagement.amendment_history).length;
   const boxHeight = 31.5;
   const estimatedMinHeight = boxHeight + 14;
 

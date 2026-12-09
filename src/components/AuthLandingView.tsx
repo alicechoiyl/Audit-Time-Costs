@@ -52,7 +52,7 @@ export const AuthLandingView: React.FC<AuthLandingViewProps> = ({
   onCancelToDemo,
 }) => {
   const [tab, setTab] = useState<AuthTab>('SIGN_IN');
-  const [email, setEmail] = useState('alice.tan@meridian-firm.my');
+  const [email, setEmail] = useState('weijie.lim@ingwang.my');
   const [fullName, setFullName] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -193,11 +193,13 @@ export const AuthLandingView: React.FC<AuthLandingViewProps> = ({
     const salt = generateSalt();
     const hash = await hashPassword(password, salt);
 
-    // Spec requirement: Sign-Up automatically assigns Executor Level 1 (RM 50/hr) as Active
+    // Default Sign-Up Role: Executor engagement role (L1, RM 50/hr) with NO System Roles until granted by a System Admin
     const newStaff: StaffMember = {
       id: `staff-${Date.now().toString(36)}`,
       name: fullName.trim(),
       title: 'Audit Associate (Executor L1)',
+      engagement_roles: ['EXECUTOR'],
+      system_roles: [],
       roles: ['EXECUTOR'],
       role: 'EXECUTOR',
       departments: ['AUDIT'],
@@ -265,7 +267,7 @@ export const AuthLandingView: React.FC<AuthLandingViewProps> = ({
       onAuditSecurityEvent(
         'USER_REGISTERED',
         staff,
-        `New user ${staff.name} (${staff.email}) signed up via 2FA (Auto-assigned Executor Level 1 — RM 50/hr, Active).`
+        `New user ${staff.name} (${staff.email}) signed up via 2FA (Assigned Engagement Role: Executor L1 — RM 50/hr; System Roles: None).`
       );
       setPending2FA(null);
       onLoginSuccess(staff);
@@ -476,8 +478,8 @@ export const AuthLandingView: React.FC<AuthLandingViewProps> = ({
             ) : tab === 'SIGN_UP' ? (
               <form onSubmit={handleSignUpSubmit} className="space-y-3.5">
                 <div className="rounded border border-[#76ABAE]/40 bg-[#EFE8DD]/35 px-3 py-2 text-[11px] text-[#303841]">
-                  Self-registration automatically provisions <strong>Executor Level 1 (RM 50/hr)</strong>{' '}
-                  in Active status after 6-digit 2FA verification.
+                  Self-registration assigns the <strong>Executor</strong> engagement role (Level 1 · RM 50/hr) with{' '}
+                  <strong>no System Roles</strong> until granted by a System Admin.
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-[#303841]">Full Name</label>
@@ -496,7 +498,7 @@ export const AuthLandingView: React.FC<AuthLandingViewProps> = ({
                     type="email"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    placeholder="marcus@meridian-firm.my"
+                    placeholder="name@ingwang.my"
                     required
                     className="mt-1 w-full rounded-md border border-[#303841]/25 px-3 py-2 text-xs text-[#303841] focus:border-[#76ABAE] focus:outline-none"
                   />

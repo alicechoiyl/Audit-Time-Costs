@@ -17,6 +17,7 @@ import {
   extractFyeYear,
   formatRM,
   getCompanyAddressLines,
+  getEngagementJobReference,
   getSafeReferenceFilenamePart,
   resolveOptionalFeeDisplay,
 } from './rpg7';
@@ -83,7 +84,7 @@ export function buildProposedAuditFeeLetterData(
   engagement: AuditEngagement,
   now = new Date()
 ): ProposedAuditFeeLetterData {
-  const fileNo = engagement.client_info.file_number?.trim() || engagement.engagement_id;
+  const jobRef = getEngagementJobReference(engagement);
   const fyeYear = extractFyeYear(engagement.client_info.fye_date) || String(now.getFullYear());
   const initial = getPreparerOrManagerInitial(engagement);
 
@@ -118,7 +119,7 @@ export function buildProposedAuditFeeLetterData(
   const mbrsFeeFormatted = formatRM(mbrsFee);
 
   return {
-    ourRef: `${fileNo} / ${fyeYear} / ${initial}`,
+    ourRef: `${jobRef} / ${initial}`,
     generationDate: formatCurrentGenerationDate(now),
     clientName,
     registrationNo,
