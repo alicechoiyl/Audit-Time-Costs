@@ -22,7 +22,7 @@ import {
 import {
   canUserCreateEngagement,
   evaluateEngagementAccess,
-  hasSystemRole,
+  getAllowedDepartmentsForCreation,
 } from '../utils/permissions';
 
 interface EngagementListProps {
@@ -51,25 +51,25 @@ export const EngagementList: React.FC<EngagementListProps> = ({
   const [search, setSearch] = useState('');
   const [deptFilter, setDeptFilter] = useState<'ALL' | Department>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | EngagementStatus>('ALL');
-  const creatableDepartments: Department[] = useMemo(() => {
-    if (hasSystemRole(currentUser, 'SYSTEM_ADMIN')) {
-      return ['AUDIT', 'ACCOUNTS', 'FINANCE'];
-    }
-    const userDepts = Array.isArray(currentUser.departments) && currentUser.departments.length > 0
-      ? currentUser.departments
-      : (['AUDIT'] as Department[]);
-    return userDepts;
-  }, [currentUser]);
+  const creatableDepartments: Department[] = useMemo(
+    () => getAllowedDepartmentsForCreation(currentUser),
+    [currentUser]
+  );
 
-  const [newDept, setNewDept] = useState<Department>(creatableDepartments[0] || 'AUDIT');
+  const [newDept, setNewDept] = useState<Department | ''>(creatableDepartments[0] || '');
 
   useEffect(() => {
-    if (!creatableDepartments.includes(newDept)) {
-      setNewDept(creatableDepartments[0] || 'AUDIT');
+    if (creatableDepartments.length === 0) {
+      if (newDept !== '') setNewDept('');
+      return;
+    }
+    if (!newDept || !creatableDepartments.includes(newDept)) {
+      setNewDept(creatableDepartments[0]);
     }
   }, [creatableDepartments, newDept]);
 
   const canCreate = canUserCreateEngagement(currentUser);
+  const hasAssignableDepartment = creatableDepartments.length > 0 && Boolean(newDept);
 
   const visible = useMemo(() => {
     return engagements
@@ -124,21 +124,44 @@ export const EngagementList: React.FC<EngagementListProps> = ({
 
         {canCreate && (
           <div className="flex items-center gap-2">
-            <select
-              value={newDept}
-              onChange={(e) => setNewDept(e.target.value as Department)}
-              className="rounded-md border border-[#303841]/25 bg-white px-2.5 py-2 text-xs font-semibold text-[#303841]"
-            >
-              {creatableDepartments.map((dept) => (
-                <option key={dept} value={dept}>
-                  {getDepartmentLabel(dept)} Dept
-                </option>
-              ))}
-            </select>
+            {creatableDepartments.length > 1 ? (
+              <select
+                value={newDept}
+                onChange={(e) => setNewDept(e.target.value as Department)}
+                className="rounded-md border border-[#303841]/25 bg-white px-2.5 py-2 text-xs font-semibold text-[#303841]"
+              >
+                {creatableDepartments.map((dept) => (
+                  <option key={dept} value={dept}>
+                    {getDepartmentLabel(dept)} Dept
+                  </option>
+                ))}
+              </select>
+            ) : creatableDepartments.length === 1 ? (
+              <span
+                title={`Assigned to ${getDepartmentLabel(creatableDepartments[0])} Department`}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#303841]/20 bg-[#EFE8DD]/50 px-2.5 py-2 text-xs font-semibold text-[#303841]"
+              >
+                <Lock className="h-3 w-3 text-[#303841]/60" />
+                Department: {getDepartmentLabel(creatableDepartments[0])}
+              </span>
+            ) : null}
             <button
               type="button"
-              onClick={() => onCreateNew(newDept)}
-              className="inline-flex items-center gap-1.5 rounded-md bg-[#FF5722] px-4 py-2 text-xs font-semibold text-white hover:bg-[#e64a19] whitespace-nowrap"
+              disabled={!hasAssignableDepartment}
+              title={
+                !hasAssignableDepartment
+                  ? 'No department assigned — contact System Admin'
+                  : `Create new ${getDepartmentLabel(newDept as Department)} engagement`
+              }
+              onClick={() => {
+                if (!hasAssignableDepartment || !newDept) return;
+                onCreateNew(newDept);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-md px-4 py-2 text-xs font-semibold whitespace-nowrap transition-colors ${
+                hasAssignableDepartment
+                  ? 'bg-[#FF5722] text-white hover:bg-[#e64a19]'
+                  : 'cursor-not-allowed bg-[#303841]/20 text-[#303841]/55'
+              }`}
             >
               <Plus className="h-4 w-4" />
               New Engagement

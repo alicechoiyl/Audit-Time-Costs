@@ -72,6 +72,12 @@
   .no-print {
     display: none !important;
   }
+  .print-full-width {
+    padding-left: 0 !important;
+    margin-left: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+  }
   .print-only {
     display: block !important;
   }

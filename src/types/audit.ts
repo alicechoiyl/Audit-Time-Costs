@@ -42,10 +42,12 @@ export type PartnerFeeSourceTag =
 
 export type TargetFeeCategory =
   | 'AUDIT_FEE'
+  | 'ACCOUNTANCY_FEE'
   | 'COMPILATION_FEE'
   | 'MBRS_CONVERSION_FEE'
   | 'TAX_FEE'
-  | 'MITRS_SUBMISSION_FEE';
+  | 'MITRS_SUBMISSION_FEE'
+  | 'OTHER_FEE';
 
 export interface PartnerFeeCategoryDecision {
   mode: 'FIXED' | 'RANGE' | 'TO_BE_DECIDED';
@@ -60,6 +62,11 @@ export interface PartnerFeeDecisionPayload {
   cyAuditRangeMin?: number | null;
   cyAuditRangeMax?: number | null;
   cyAuditSource?: PartnerFeeSourceTag;
+  cyAccountancyFee: number | null;
+  cyAccountancyStatus?: OptionalFeeStatus;
+  cyAccountancyRangeMin?: number | null;
+  cyAccountancyRangeMax?: number | null;
+  cyAccountancySource?: PartnerFeeSourceTag;
   cyCompilationFee: number | null;
   cyCompilationStatus?: OptionalFeeStatus;
   cyCompilationRangeMin?: number | null;
@@ -80,6 +87,11 @@ export interface PartnerFeeDecisionPayload {
   mitrsRangeMin?: number | null;
   mitrsRangeMax?: number | null;
   mitrsSource?: PartnerFeeSourceTag;
+  otherFee?: number | null;
+  otherStatus?: OptionalFeeStatus;
+  otherRangeMin?: number | null;
+  otherRangeMax?: number | null;
+  otherSource?: PartnerFeeSourceTag;
   varianceReason: string;
   revisionReason?: string;
 }
@@ -88,6 +100,7 @@ export interface StaffMember {
   id: string;
   name: string;
   title: string;
+  position?: string;
   engagement_roles: EngagementRole[];
   system_roles: AdminSystemRole[];
   roles: SystemRole[];
@@ -96,6 +109,8 @@ export interface StaffMember {
   executor_tier: ExecutorTier;
   supervisorId?: string | null;
   email: string;
+  contact_extension?: string;
+  default_landing_view?: 'engagements' | 'time_ledger';
   password_hash?: string;
   password_salt?: string;
   must_change_password?: boolean;
@@ -324,6 +339,7 @@ export interface AuditEngagement {
     industry: string;
     target_fee_category?: TargetFeeCategory;
     target_fee_categories?: TargetFeeCategory[];
+    other_fee_description?: string;
   };
   team_assignment: {
     pic_ids: string[];
@@ -352,12 +368,16 @@ export interface AuditEngagement {
     tax_handled_by_firm: boolean;
     tax_agent_external: boolean;
     py_tax_fee: number;
+    accountancy_na?: boolean;
+    py_accountancy_fee?: number;
     compilation_na?: boolean;
     py_compilation_fee?: number;
     mbrs_na?: boolean;
     py_mbrs_fee?: number;
     mitrs_na?: boolean;
     py_mitrs_fee?: number;
+    other_na?: boolean;
+    py_other_fee?: number;
   };
   quotation: {
     quotation_issued: boolean;
@@ -367,35 +387,46 @@ export interface AuditEngagement {
     tax_included: boolean;
     fixed_audit_fee: number;
     fixed_tax_fee: number;
+    fixed_accountancy_fee?: number;
     fixed_compilation_fee?: number;
     fixed_mbrs_fee?: number;
     fixed_mitrs_fee?: number;
+    fixed_other_fee?: number;
     audit_is_range?: boolean;
+    accountancy_is_range?: boolean;
     compilation_is_range?: boolean;
     mbrs_is_range?: boolean;
     tax_is_range?: boolean;
     mitrs_is_range?: boolean;
+    other_is_range?: boolean;
     range_audit_min: number;
     range_audit_max: number;
     range_tax_min: number;
     range_tax_max: number;
+    range_accountancy_min?: number;
+    range_accountancy_max?: number;
     range_compilation_min?: number;
     range_compilation_max?: number;
     range_mbrs_min?: number;
     range_mbrs_max?: number;
     range_mitrs_min?: number;
     range_mitrs_max?: number;
+    range_other_min?: number;
+    range_other_max?: number;
   };
   tu_confirmed_fees?: {
     accounts_done_by_tu?: boolean;
     audit_fee_na?: boolean;
     audit_fee: number;
+    accountancy_fee_na?: boolean;
+    accountancy_fee?: number;
     compilation_fee_na?: boolean;
     compilation_fee: number;
     mbrs_fee?: number;
     tax_fee_na?: boolean;
     tax_fee: number;
     mitrs_fee?: number;
+    other_fee?: number;
   };
   schedule: {
     commencement_date: string;
@@ -446,6 +477,11 @@ export interface AuditEngagement {
     decided_cy_audit_range_min?: number | null;
     decided_cy_audit_range_max?: number | null;
     decided_cy_audit_source?: PartnerFeeSourceTag;
+    decided_cy_accountancy_fee?: number | null;
+    decided_cy_accountancy_status?: OptionalFeeStatus;
+    decided_cy_accountancy_range_min?: number | null;
+    decided_cy_accountancy_range_max?: number | null;
+    decided_cy_accountancy_source?: PartnerFeeSourceTag;
     decided_cy_compilation_fee?: number | null;
     decided_cy_compilation_status?: OptionalFeeStatus;
     decided_cy_compilation_range_min?: number | null;
@@ -466,6 +502,11 @@ export interface AuditEngagement {
     decided_mitrs_range_min?: number | null;
     decided_mitrs_range_max?: number | null;
     decided_mitrs_source?: PartnerFeeSourceTag;
+    decided_other_fee?: number | null;
+    decided_other_status?: OptionalFeeStatus;
+    decided_other_range_min?: number | null;
+    decided_other_range_max?: number | null;
+    decided_other_source?: PartnerFeeSourceTag;
     fee_variance_reason: string;
     partner_revised_at?: string;
     partner_revised_by_id?: string;

@@ -1,13 +1,22 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Archive,
+  Briefcase,
+  Check,
+  Eye,
+  EyeOff,
   KeyRound,
   Lock,
   LockOpen,
+  Pencil,
+  Plus,
+  Trash2,
   UserCheck,
   UserPlus,
   Users,
   UserX,
+  X,
 } from 'lucide-react';
 import type {
   AdminSystemRole,
@@ -21,7 +30,10 @@ import type {
 import {
   deriveLegacyRoles,
   getStoredDepartmentRoster,
+  getStoredPositionDescriptions,
+  resolveStaffPosition,
   saveDepartmentRoster,
+  savePositionDescriptions,
 } from '../data/roster';
 import {
   getEngagementRolesLabel,
@@ -29,8 +41,11 @@ import {
   hasSystemRole,
 } from '../utils/permissions';
 import { EXECUTOR_TIER_RATES } from '../utils/rpg7';
+import { generateSalt, hashPassword } from '../utils/authCrypto';
 import { AuditTrailPanel } from './AuditTrailPanel';
 import { DeletedSubmissionsBackupPanel } from './DeletedSubmissionsBackupPanel';
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 interface RosterViewProps {
   currentUser: StaffMember;
@@ -81,14 +96,29 @@ export const RosterView: React.FC<RosterViewProps> = ({
   onNotifyBackupDownload,
 }) => {
   const [roster, setRoster] = useState<StaffMember[]>(() => getStoredDepartmentRoster());
+  const [positions, setPositions] = useState<string[]>(() => getStoredPositionDescriptions());
   const [showAddForm, setShowAddForm] = useState(false);
-  const [adminTab, setAdminTab] = useState<'staff_audit' | 'deleted_backups'>('staff_audit');
+  const [adminTab, setAdminTab] = useState<'staff_audit' | 'deleted_backups' | 'positions'>('staff_audit');
   const [roleGuardNotice, setRoleGuardNotice] = useState('');
+
+  // Positions manager state
+  const [newPositionInput, setNewPositionInput] = useState('');
+  const [editingPositionOld, setEditingPositionOld] = useState<string | null>(null);
+  const [editingPositionValue, setEditingPositionValue] = useState('');
+  const [positionNotice, setPositionNotice] = useState<{
+    type: 'success' | 'error' | 'warning';
+    text: string;
+  } | null>(null);
 
   // Add new staff state (default: Executor engagement role, 0 System Roles)
   const [newName, setNewName] = useState('');
   const [newEmail, setNewEmail] = useState('');
-  const [newTitle, setNewTitle] = useState('Audit Associate');
+  const [newPassword, setNewPassword] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [provisionError, setProvisionError] = useState('');
+  const [newPosition, setNewPosition] = useState<string>(
+    () => getStoredPositionDescriptions()[0] || 'Audit Associate'
+  );
   const [newTier, setNewTier] = useState<ExecutorTier>('L1');
   const [newEngagementRoles, setNewEngagementRoles] = useState<EngagementRole[]>(['EXECUTOR']);
   const [newSystemRoles, setNewSystemRoles] = useState<AdminSystemRole[]>([]);
@@ -101,7 +131,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
 
   useEffect(() => {
     setRoster(getStoredDepartmentRoster());
-  }, [currentUser.id]);
+  }, [currentUser.id, currentUser.email, currentUser.name]);
 
   // Strict System Admin gate: non-System Admins cannot access Staff & Admin or modify roles
   if (!isSystemAdmin) {
@@ -232,6 +262,129 @@ export const RosterView: React.FC<RosterViewProps> = ({
     );
   };
 
+  const changeStaffPosition = (staffId: string, nextPosition: string) => {
+    const trimmed = nextPosition.trim();
+    if (!trimmed) return;
+    const target = roster.find((s) => s.id === staffId);
+    const next = roster.map((s) =>
+      s.id === staffId ? { ...s, position: trimmed, title: trimmed } : s
+    );
+    commitRoster(
+      next,
+      `Updated Position Description to "${trimmed}"${target ? ` for ${target.name}` : ''}`
+    );
+  };
+
+  const handleAddPosition = (e: React.FormEvent) => {
+    e.preventDefault();
+    setPositionNotice(null);
+    const trimmed = newPositionInput.trim();
+    if (!trimmed) {
+      setPositionNotice({ type: 'error', text: 'Please enter a Position Description.' });
+      return;
+    }
+    if (positions.some((p) => p.toLowerCase() === trimmed.toLowerCase())) {
+      setPositionNotice({
+        type: 'error',
+        text: `Position "${trimmed}" already exists in the master list.`,
+      });
+      return;
+    }
+    const nextPositions = [...positions, trimmed];
+    setPositions(nextPositions);
+    savePositionDescriptions(nextPositions);
+    setNewPositionInput('');
+    setPositionNotice({
+      type: 'success',
+      text: `Added "${trimmed}" to the Position Descriptions master list.`,
+    });
+  };
+
+  const handleSaveRenamePosition = (oldName: string) => {
+    setPositionNotice(null);
+    const trimmed = editingPositionValue.trim();
+    if (!trimmed) {
+      setPositionNotice({ type: 'error', text: 'Position Description cannot be empty.' });
+      return;
+    }
+    if (
+      trimmed.toLowerCase() !== oldName.toLowerCase() &&
+      positions.some((p) => p.toLowerCase() === trimmed.toLowerCase())
+    ) {
+      setPositionNotice({
+        type: 'error',
+        text: `Position "${trimmed}" already exists in the master list.`,
+      });
+      return;
+    }
+
+    const nextPositions = positions.map((p) => (p === oldName ? trimmed : p));
+    setPositions(nextPositions);
+    savePositionDescriptions(nextPositions);
+    if (newPosition === oldName) {
+      setNewPosition(trimmed);
+    }
+
+    const affectedCount = roster.filter((s) => resolveStaffPosition(s) === oldName).length;
+    if (affectedCount > 0) {
+      const nextRoster = roster.map((s) =>
+        resolveStaffPosition(s) === oldName
+          ? { ...s, position: trimmed, title: trimmed }
+          : s
+      );
+      commitRoster(
+        nextRoster,
+        `Renamed position "${oldName}" to "${trimmed}" (${affectedCount} staff updated)`
+      );
+    }
+
+    setEditingPositionOld(null);
+    setEditingPositionValue('');
+    setPositionNotice({
+      type: 'success',
+      text:
+        affectedCount > 0
+          ? `Renamed "${oldName}" to "${trimmed}" and automatically updated ${affectedCount} assigned staff member${affectedCount === 1 ? '' : 's'}.`
+          : `Renamed "${oldName}" to "${trimmed}".`,
+    });
+  };
+
+  const handleDeletePosition = (targetPosition: string) => {
+    setPositionNotice(null);
+    const activeAssigned = roster.filter(
+      (s) => s.is_active && resolveStaffPosition(s) === targetPosition
+    );
+    if (activeAssigned.length > 0) {
+      const names = activeAssigned.map((s) => s.name).join(', ');
+      setPositionNotice({
+        type: 'warning',
+        text: `Cannot delete "${targetPosition}" because ${activeAssigned.length} active staff member${
+          activeAssigned.length === 1 ? ' is' : 's are'
+        } currently assigned to it (${names}). Reassign ${
+          activeAssigned.length === 1 ? 'them' : 'these staff members'
+        } to another position first.`,
+      });
+      return;
+    }
+    if (positions.length <= 1) {
+      setPositionNotice({
+        type: 'warning',
+        text: 'At least one Position Description must remain in the master list.',
+      });
+      return;
+    }
+    const nextPositions = positions.filter((p) => p !== targetPosition);
+    setPositions(nextPositions);
+    savePositionDescriptions(nextPositions);
+    if (newPosition === targetPosition) {
+      setNewPosition(nextPositions[0] || 'Audit Associate');
+    }
+    setPositionNotice({
+      type: 'success',
+      text: `Removed "${targetPosition}" from the Position Descriptions master list.`,
+    });
+  };
+
   const toggleActiveStatus = (staffId: string) => {
     setRoleGuardNotice('');
     const target = roster.find((s) => s.id === staffId);
@@ -263,9 +416,35 @@ export const RosterView: React.FC<RosterViewProps> = ({
     commitRoster(next, `Toggled Active/Non-Active account status for ${target.name}`);
   };
 
-  const handleCreateUser = (e: React.FormEvent) => {
+  const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim() || !newEmail.trim()) return;
+    setProvisionError('');
+    const trimmedName = newName.trim();
+    const normalizedEmail = newEmail.trim().toLowerCase();
+    if (!trimmedName || !normalizedEmail) {
+      setProvisionError('Full Name and Work Email are required.');
+      return;
+    }
+    if (!EMAIL_PATTERN.test(normalizedEmail)) {
+      setProvisionError('Please enter a valid Work Email address.');
+      return;
+    }
+    if (roster.some((s) => s.email.trim().toLowerCase() === normalizedEmail)) {
+      setProvisionError(`Work Email "${normalizedEmail}" is already assigned to an existing staff account.`);
+      return;
+    }
+    if (newPassword.length < 6) {
+      setProvisionError('Initial Password must be at least 6 characters long.');
+      return;
+    }
+    const chosenPosition = newPosition.trim();
+    if (!chosenPosition) {
+      setProvisionError('Please select a Position from the maintained master list.');
+      return;
+    }
+
+    const salt = generateSalt();
+    const hash = await hashPassword(newPassword, salt);
     const safeEngagementRoles: EngagementRole[] =
       newEngagementRoles.length === 0 && newSystemRoles.length === 0
         ? ['EXECUTOR']
@@ -273,23 +452,32 @@ export const RosterView: React.FC<RosterViewProps> = ({
     const derived = deriveLegacyRoles(safeEngagementRoles, newSystemRoles);
     const created: StaffMember = {
       id: `staff-${Date.now().toString(36)}`,
-      name: newName.trim(),
-      title: newTitle.trim() || 'Staff Member',
+      name: trimmedName,
+      title: chosenPosition,
+      position: chosenPosition,
       engagement_roles: safeEngagementRoles,
       system_roles: newSystemRoles,
       roles: derived,
       role: derived[0] || null,
       departments: newDepts.length > 0 ? newDepts : ['AUDIT'],
       executor_tier: newTier,
-      email: newEmail.trim().toLowerCase(),
+      email: normalizedEmail,
+      password_salt: salt,
+      password_hash: hash,
       is_active: true,
       is_locked: false,
       failed_login_attempts: 0,
       account_status: 'ACTIVE',
     };
-    commitRoster([created, ...roster], `Provisioned new user ${created.name}`);
+    commitRoster(
+      [created, ...roster],
+      `Provisioned new user ${created.name} (${created.email}) as ${chosenPosition}`
+    );
     setNewName('');
     setNewEmail('');
+    setNewPassword('');
+    setNewPosition(positions[0] || 'Audit Associate');
+    setProvisionError('');
     setNewEngagementRoles(['EXECUTOR']);
     setNewSystemRoles([]);
     setShowAddForm(false);
@@ -354,6 +542,30 @@ export const RosterView: React.FC<RosterViewProps> = ({
             {deletedBackups.length}
           </span>
         </button>
+        <button
+          type="button"
+          onClick={() => {
+            setAdminTab('positions');
+            setPositionNotice(null);
+          }}
+          className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+            adminTab === 'positions'
+              ? 'bg-[#303841] text-white'
+              : 'bg-white border border-[#303841]/20 text-[#303841] hover:bg-[#EFE8DD]/60'
+          }`}
+        >
+          <Briefcase className="h-3.5 w-3.5 text-[#76ABAE]" />
+          Positions
+          <span
+            className={`ml-1 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums ${
+              adminTab === 'positions'
+                ? 'bg-[#76ABAE] text-white'
+                : 'bg-[#EFE8DD] text-[#303841]'
+            }`}
+          >
+            {positions.length}
+          </span>
+        </button>
       </div>
 
       {adminTab === 'deleted_backups' ? (
@@ -365,6 +577,179 @@ export const RosterView: React.FC<RosterViewProps> = ({
           onPurgeBackup={onPurgeBackup}
           onNotifyDownload={onNotifyBackupDownload}
         />
+      ) : adminTab === 'positions' ? (
+        <div className="space-y-4">
+          <div className="rounded-lg border border-[#303841]/15 bg-white p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-bold text-[#303841]">
+                  Position Descriptions Master List
+                </h2>
+                <p className="mt-0.5 text-xs text-[#303841]/70">
+                  Maintain standardized firm job titles. Assigned positions appear on staff profiles and automatically populate in the Letter of Independence Declaration.
+                </p>
+              </div>
+            </div>
+
+            {positionNotice && (
+              <div
+                className={`flex items-start gap-2 rounded-md border px-3.5 py-2.5 text-xs font-medium ${
+                  positionNotice.type === 'success'
+                    ? 'border-[#76ABAE]/50 bg-[#76ABAE]/10 text-[#303841]'
+                    : positionNotice.type === 'warning'
+                    ? 'border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]'
+                    : 'border-[#FF5722]/40 bg-[#FF5722]/10 text-[#303841]'
+                }`}
+              >
+                {positionNotice.type === 'warning' && (
+                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-[#D97706]" />
+                )}
+                <span>{positionNotice.text}</span>
+              </div>
+            )}
+
+            <form
+              onSubmit={handleAddPosition}
+              className="flex flex-wrap items-center gap-2 border-t border-[#EFE8DD] pt-4"
+            >
+              <input
+                type="text"
+                value={newPositionInput}
+                onChange={(e) => {
+                  setNewPositionInput(e.target.value);
+                  if (positionNotice) setPositionNotice(null);
+                }}
+                placeholder="Add new position description (e.g. Tax Associate, Audit Director)"
+                className="flex-1 min-w-[240px] rounded border border-[#303841]/25 px-3 py-2 text-xs text-[#303841] focus:border-[#76ABAE] focus:outline-none"
+              />
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#303841] px-4 py-2 text-xs font-semibold text-white hover:bg-[#232a31] whitespace-nowrap"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add Position
+              </button>
+            </form>
+
+            <div className="overflow-hidden rounded-md border border-[#303841]/15">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="bg-[#303841] text-white">
+                    <th className="px-4 py-2.5 text-left font-semibold">Position Description</th>
+                    <th className="px-4 py-2.5 text-left font-semibold">Assigned Staff</th>
+                    <th className="px-4 py-2.5 text-right font-semibold">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EFE8DD]">
+                  {positions.map((pos) => {
+                    const assignedAll = roster.filter((s) => resolveStaffPosition(s) === pos);
+                    const assignedActive = assignedAll.filter((s) => s.is_active);
+                    const isEditing = editingPositionOld === pos;
+
+                    return (
+                      <tr key={pos} className="even:bg-[#F8F6F2]/75">
+                        <td className="px-4 py-3 align-middle">
+                          {isEditing ? (
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="text"
+                                value={editingPositionValue}
+                                onChange={(e) => setEditingPositionValue(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    handleSaveRenamePosition(pos);
+                                  } else if (e.key === 'Escape') {
+                                    setEditingPositionOld(null);
+                                    setEditingPositionValue('');
+                                  }
+                                }}
+                                autoFocus
+                                className="w-full max-w-xs rounded border border-[#76ABAE] bg-white px-2.5 py-1 text-xs font-medium text-[#303841] focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleSaveRenamePosition(pos)}
+                                className="inline-flex items-center gap-1 rounded bg-[#76ABAE] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#5e9699]"
+                              >
+                                <Check className="h-3 w-3" />
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingPositionOld(null);
+                                  setEditingPositionValue('');
+                                }}
+                                className="inline-flex items-center gap-1 rounded border border-[#303841]/25 bg-white px-2 py-1 text-[11px] font-medium text-[#303841] hover:bg-[#EFE8DD]"
+                              >
+                                <X className="h-3 w-3" />
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="font-semibold text-[#303841]">{pos}</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 align-middle">
+                          {assignedAll.length === 0 ? (
+                            <span className="text-[11px] italic text-[#303841]/50">
+                              Unassigned
+                            </span>
+                          ) : (
+                            <div className="space-y-0.5">
+                              <span className="font-mono text-[11px] font-semibold text-[#303841] tabular-nums">
+                                {assignedActive.length} active
+                                {assignedAll.length > assignedActive.length
+                                  ? ` · ${assignedAll.length - assignedActive.length} inactive`
+                                  : ''}
+                              </span>
+                              <p className="text-[11px] text-[#303841]/70">
+                                {assignedAll
+                                  .map((s) => `${s.name}${s.is_active ? '' : ' (Inactive)'}`)
+                                  .join(', ')}
+                              </p>
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 align-middle text-right">
+                          {!isEditing && (
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingPositionOld(pos);
+                                  setEditingPositionValue(pos);
+                                  setPositionNotice(null);
+                                }}
+                                className="inline-flex items-center gap-1 rounded border border-[#303841]/25 bg-white px-2.5 py-1 text-[11px] font-medium text-[#303841] hover:bg-[#EFE8DD]"
+                              >
+                                <Pencil className="h-3 w-3 text-[#76ABAE]" />
+                                Rename
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeletePosition(pos)}
+                                className={`inline-flex items-center gap-1 rounded border px-2.5 py-1 text-[11px] font-medium ${
+                                  assignedActive.length > 0
+                                    ? 'border-[#303841]/15 bg-[#F8F6F2] text-[#303841]/50 hover:bg-[#FFFBEB] hover:text-[#B45309]'
+                                    : 'border-[#FF5722]/35 bg-white text-[#FF5722] hover:bg-[#FF5722]/10'
+                                }`}
+                              >
+                                <Trash2 className="h-3 w-3" />
+                                Delete
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
       ) : (
         <>
           {/* Tier Rate Legend */}
@@ -404,35 +789,85 @@ export const RosterView: React.FC<RosterViewProps> = ({
               className="rounded-lg border border-[#76ABAE]/50 bg-white p-5 space-y-4"
             >
               <h2 className="text-sm font-bold text-[#303841]">Provision New Staff Profile</h2>
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              {provisionError && (
+                <div className="rounded-md border border-[#FF5722]/40 bg-[#FF5722]/10 px-3 py-2 text-xs font-medium text-[#303841]">
+                  {provisionError}
+                </div>
+              )}
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
                 <div>
-                  <label className="block text-xs font-semibold text-[#303841]">Full Name</label>
+                  <label className="block text-xs font-semibold text-[#303841]">Full Name *</label>
                   <input
                     type="text"
                     required
                     value={newName}
-                    onChange={(e) => setNewName(e.target.value)}
+                    onChange={(e) => {
+                      setNewName(e.target.value);
+                      setProvisionError('');
+                    }}
                     className="mt-1 w-full rounded border border-[#303841]/25 px-3 py-1.5 text-xs"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-[#303841]">Email</label>
+                  <label className="block text-xs font-semibold text-[#303841]">Work Email *</label>
                   <input
                     type="email"
                     required
                     value={newEmail}
-                    onChange={(e) => setNewEmail(e.target.value)}
+                    onChange={(e) => {
+                      setNewEmail(e.target.value);
+                      setProvisionError('');
+                    }}
+                    placeholder="name@ingwang.my"
                     className="mt-1 w-full rounded border border-[#303841]/25 px-3 py-1.5 text-xs"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-[#303841]">Designation</label>
-                  <input
-                    type="text"
-                    value={newTitle}
-                    onChange={(e) => setNewTitle(e.target.value)}
-                    className="mt-1 w-full rounded border border-[#303841]/25 px-3 py-1.5 text-xs"
-                  />
+                  <label className="block text-xs font-semibold text-[#303841]">Password *</label>
+                  <div className="relative mt-1">
+                    <input
+                      type={showNewPassword ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      value={newPassword}
+                      onChange={(e) => {
+                        setNewPassword(e.target.value);
+                        setProvisionError('');
+                      }}
+                      placeholder="Min. 6 characters"
+                      className="w-full rounded border border-[#303841]/25 px-3 py-1.5 pr-8 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowNewPassword((v) => !v)}
+                      aria-label={showNewPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[#303841]/55 hover:text-[#303841]"
+                    >
+                      {showNewPassword ? (
+                        <EyeOff className="h-3.5 w-3.5" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#303841]">Position *</label>
+                  <select
+                    required
+                    value={newPosition}
+                    onChange={(e) => {
+                      setNewPosition(e.target.value);
+                      setProvisionError('');
+                    }}
+                    className="mt-1 w-full rounded border border-[#303841]/25 bg-white px-3 py-1.5 text-xs text-[#303841]"
+                  >
+                    {positions.map((pos) => (
+                      <option key={pos} value={pos}>
+                        {pos}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
 
@@ -567,7 +1002,30 @@ export const RosterView: React.FC<RosterViewProps> = ({
                       <td className="px-4 py-3 align-top">
                         <p className="font-semibold text-[#303841]">{staff.name}</p>
                         <p className="text-[11px] text-[#303841]/65">{staff.email}</p>
-                        <div className="mt-1 space-y-0.5 text-[10px]">
+                        <div className="mt-2">
+                          <label className="block text-[10px] font-semibold uppercase tracking-wider text-[#303841]/55">
+                            Position
+                          </label>
+                          <select
+                            aria-label={`Position for ${staff.name}`}
+                            value={resolveStaffPosition(staff)}
+                            onChange={(e) => changeStaffPosition(staff.id, e.target.value)}
+                            className="mt-0.5 w-full max-w-[200px] rounded border border-[#303841]/25 bg-white px-2 py-1 text-[11px] font-medium text-[#303841] focus:border-[#76ABAE] focus:outline-none"
+                          >
+                            {!positions.includes(resolveStaffPosition(staff)) &&
+                              resolveStaffPosition(staff) && (
+                                <option value={resolveStaffPosition(staff)}>
+                                  {resolveStaffPosition(staff)}
+                                </option>
+                              )}
+                            {positions.map((pos) => (
+                              <option key={pos} value={pos}>
+                                {pos}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="mt-1.5 space-y-0.5 text-[10px]">
                           <p className="text-[#303841]/75">
                             <span className="font-semibold text-[#FF5722]">Sys:</span>{' '}
                             {getSystemRolesLabel(staff, true)}

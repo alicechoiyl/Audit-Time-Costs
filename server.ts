@@ -380,6 +380,77 @@ async function startServer() {
     return res.json({ ok: true, auditLog: logEntry });
   });
 
+  app.post('/api/auth/partner-password/update', (req, res) => {
+    const { currentUser, currentPassword, newPassword, partnerAuthProof, prevHash } = req.body || {};
+    if (!currentUser?.id) {
+      return res.status(401).json({ error: 'Unauthorized: Authenticated user context is required.' });
+    }
+    const userRoles = currentUser?.roles?.length ? currentUser.roles : currentUser?.role;
+    if (!rolesInclude(userRoles, 'PARTNER')) {
+      return res.status(403).json({
+        error: 'Forbidden: Only a Partner can rotate a Partner authorization password.',
+      });
+    }
+
+    const existing = partnerCredentialStore.get(currentUser.id);
+    if (existing?.locked) {
+      return res.status(423).json({
+        error: 'Partner account is LOCKED. Contact System Admin to unlock before updating password.',
+      });
+    }
+
+    const cleanNewPassword = typeof newPassword === 'string' ? newPassword : '';
+    if (cleanNewPassword.length < 6) {
+      return res.status(400).json({ error: 'New password must be at least 6 characters long.' });
+    }
+
+    if (existing?.hash && existing?.salt) {
+      const provided = typeof currentPassword === 'string' ? currentPassword : '';
+      const candidate = hashServerScrypt(provided, existing.salt);
+      if (!provided || !timingSafeStringMatch(existing.hash, candidate)) {
+        return res.status(403).json({ error: 'Current password is incorrect.' });
+      }
+    } else if (partnerAuthProof?.salt && partnerAuthProof?.hash) {
+      const provided = typeof currentPassword === 'string' ? currentPassword : '';
+      const candidate = hashLegacyWebCryptoSha256(provided, String(partnerAuthProof.salt));
+      if (
+        !provided ||
+        !timingSafeStringMatch(String(partnerAuthProof.hash).toLowerCase(), candidate.toLowerCase())
+      ) {
+        return res.status(403).json({ error: 'Current password is incorrect.' });
+      }
+    } else {
+      return res.status(403).json({
+        error: 'Current password verification proof is required to rotate Partner credentials.',
+      });
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = hashServerScrypt(cleanNewPassword, salt);
+    partnerCredentialStore.set(currentUser.id, {
+      salt,
+      hash,
+      failedAttempts: 0,
+      locked: false,
+    });
+
+    const logEntry = appendAuditLog(
+      {
+        actorId: currentUser.id,
+        actorName: currentUser.name,
+        actorRole: Array.isArray(userRoles) ? userRoles.join(', ') : String(userRoles || 'PARTNER'),
+        action: 'PARTNER_PASSWORD_CONFIGURED',
+        entityType: 'SYSTEM',
+        entityId: currentUser.id,
+        clientName: 'Security Governance',
+        summary: `Partner ${currentUser.name} updated their personal login password and Partner authorization PIN via My Profile`,
+      },
+      typeof prevHash === 'string' ? prevHash : undefined
+    );
+
+    return res.json({ ok: true, auditLog: logEntry });
+  });
+
   // System Admin unlock endpoint to clear server-side Partner password lockout
   app.post('/api/auth/partner-password/unlock', (req, res) => {
     const { currentUser, targetUserId } = req.body || {};

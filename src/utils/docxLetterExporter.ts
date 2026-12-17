@@ -17,6 +17,7 @@ import {
   extractFyeYear,
   formatRM,
   getCompanyAddressLines,
+  getConfirmedFeeBreakdown,
   getEngagementJobReference,
   getSafeReferenceFilenamePart,
   resolveOptionalFeeDisplay,
@@ -46,6 +47,8 @@ export interface ProposedAuditFeeLetterData {
   cyAuditFeeFormatted: string;
   mbrsFeeFormatted: string;
   includeMbrsClause: boolean;
+  feeScheduleItems: Array<{ label: string; displayText: string }>;
+  totalConfirmedDisplay: string;
   paragraph1: string;
   paragraph2: string;
   paragraph3Prefix: string;
@@ -117,6 +120,14 @@ export function buildProposedAuditFeeLetterData(
 
   const cyAuditFeeFormatted = formatRM(cyAuditFee);
   const mbrsFeeFormatted = formatRM(mbrsFee);
+  const confirmedBreakdown = getConfirmedFeeBreakdown(engagement);
+  const feeScheduleItems = confirmedBreakdown.items
+    .filter((item) => item.decisionMode !== 'N_A')
+    .map((item) => ({
+      label: item.label,
+      displayText: item.displayText,
+    }));
+  const totalConfirmedDisplay = confirmedBreakdown.totalConfirmedDisplay;
 
   return {
     ourRef: `${jobRef} / ${initial}`,
@@ -130,6 +141,8 @@ export function buildProposedAuditFeeLetterData(
     cyAuditFeeFormatted,
     mbrsFeeFormatted,
     includeMbrsClause,
+    feeScheduleItems,
+    totalConfirmedDisplay,
     paragraph1:
       'As your company’s Auditors, we wish to update you on the following information about the Malaysian Auditing Industry that affects you.',
     paragraph2:
@@ -300,6 +313,94 @@ export async function downloadProposedAuditFeeDocx(
               makeRun(data.paragraph4Suffix),
             ],
           }),
+          ...(data.feeScheduleItems.length > 0
+            ? [
+                new Paragraph({
+                  spacing: { before: 40, after: 80 },
+                  children: [makeRun('Summary of Proposed / Confirmed Fees:', { bold: true, size: 20 })],
+                }),
+                new Table({
+                  width: { size: 100, type: WidthType.PERCENTAGE },
+                  rows: [
+                    new TableRow({
+                      children: [
+                        new TableCell({
+                          width: { size: 65, type: WidthType.PERCENTAGE },
+                          children: [
+                            new Paragraph({
+                              spacing: { before: 40, after: 40 },
+                              children: [makeRun('Fee Description', { bold: true, size: 19 })],
+                            }),
+                          ],
+                        }),
+                        new TableCell({
+                          width: { size: 35, type: WidthType.PERCENTAGE },
+                          children: [
+                            new Paragraph({
+                              alignment: AlignmentType.RIGHT,
+                              spacing: { before: 40, after: 40 },
+                              children: [makeRun('Proposed Fee (RM)', { bold: true, size: 19 })],
+                            }),
+                          ],
+                        }),
+                      ],
+                    }),
+                    ...data.feeScheduleItems.map(
+                      (item) =>
+                        new TableRow({
+                          children: [
+                            new TableCell({
+                              width: { size: 65, type: WidthType.PERCENTAGE },
+                              children: [
+                                new Paragraph({
+                                  spacing: { before: 30, after: 30 },
+                                  children: [makeRun(item.label, { size: 19 })],
+                                }),
+                              ],
+                            }),
+                            new TableCell({
+                              width: { size: 35, type: WidthType.PERCENTAGE },
+                              children: [
+                                new Paragraph({
+                                  alignment: AlignmentType.RIGHT,
+                                  spacing: { before: 30, after: 30 },
+                                  children: [makeRun(item.displayText, { bold: true, size: 19 })],
+                                }),
+                              ],
+                            }),
+                          ],
+                        })
+                    ),
+                    new TableRow({
+                      children: [
+                        new TableCell({
+                          width: { size: 65, type: WidthType.PERCENTAGE },
+                          children: [
+                            new Paragraph({
+                              spacing: { before: 40, after: 40 },
+                              children: [makeRun('Total Confirmed Fee', { bold: true, size: 19 })],
+                            }),
+                          ],
+                        }),
+                        new TableCell({
+                          width: { size: 35, type: WidthType.PERCENTAGE },
+                          children: [
+                            new Paragraph({
+                              alignment: AlignmentType.RIGHT,
+                              spacing: { before: 40, after: 40 },
+                              children: [
+                                makeRun(data.totalConfirmedDisplay, { bold: true, size: 19 }),
+                              ],
+                            }),
+                          ],
+                        }),
+                      ],
+                    }),
+                  ],
+                }),
+                new Paragraph({ spacing: { after: 140 }, children: [] }),
+              ]
+            : []),
           new Paragraph({
             alignment: AlignmentType.JUSTIFIED,
             spacing: { after: 160 },
@@ -484,6 +585,51 @@ export function downloadProposedAuditFeePdf(engagement: AuditEngagement): string
       data.includeMbrsClause ? `${data.paragraph4Mid}${data.paragraph4MbrsFee}` : ''
     }${data.paragraph4Mid2}${data.paragraph4Fye}${data.paragraph4Suffix}`
   );
+
+  // Confirmed Fee Schedule Table (includes Accountancy Fee and all confirmed categories)
+  if (data.feeScheduleItems.length > 0) {
+    const rowHeight = 6.2;
+    const tableHeight = (data.feeScheduleItems.length + 2) * rowHeight + 8;
+    if (y + tableHeight > pageHeight - 25) {
+      doc.addPage();
+      doc.setTextColor(...FEE_LETTER_COLOR_RGB);
+      doc.setDrawColor(...FEE_LETTER_COLOR_RGB);
+      y = 20;
+    }
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.text('Summary of Proposed / Confirmed Fees:', margin, y);
+    y += 3.5;
+
+    doc.setLineWidth(0.25);
+    // Header row
+    doc.rect(margin, y, contentWidth, rowHeight);
+    doc.text('Fee Description', margin + 2.5, y + 4.3);
+    doc.text('Proposed Fee (RM)', pageWidth - margin - 2.5, y + 4.3, { align: 'right' });
+    y += rowHeight;
+
+    // Fee rows
+    data.feeScheduleItems.forEach((item) => {
+      doc.rect(margin, y, contentWidth, rowHeight);
+      doc.setFont('helvetica', 'normal');
+      doc.text(item.label, margin + 2.5, y + 4.3);
+      doc.setFont('helvetica', 'bold');
+      doc.text(item.displayText, pageWidth - margin - 2.5, y + 4.3, { align: 'right' });
+      y += rowHeight;
+    });
+
+    // Total row
+    doc.rect(margin, y, contentWidth, rowHeight);
+    doc.setFont('helvetica', 'bold');
+    doc.text('Total Confirmed Fee', margin + 2.5, y + 4.3);
+    doc.text(data.totalConfirmedDisplay, pageWidth - margin - 2.5, y + 4.3, { align: 'right' });
+    y += rowHeight + 5;
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(10);
+  }
+
   writeParagraph(data.paragraph5);
   writeParagraph(data.paragraph6, 8);
 

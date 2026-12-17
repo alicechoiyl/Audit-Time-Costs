@@ -21,7 +21,6 @@ export const FeeIncreaseLetterModal: React.FC<FeeIncreaseLetterModalProps> = ({
   const [copied, setCopied] = useState(false);
   const [downloadingDocx, setDownloadingDocx] = useState(false);
 
-  // Strictly Audit department only; never applicable to Accounts or Finance
   if (engagement.department !== 'AUDIT') {
     return null;
   }
@@ -54,7 +53,13 @@ ${data.paragraph3Prefix}${data.paragraph3Year}${data.paragraph3Suffix}
 
 ${data.paragraph4Prefix}${data.paragraph4AuditFee}${
     data.includeMbrsClause ? `${data.paragraph4Mid}${data.paragraph4MbrsFee}` : ''
-  }${data.paragraph4Mid2}${data.paragraph4Fye}${data.paragraph4Suffix}
+  }${data.paragraph4Mid2}${data.paragraph4Fye}${data.paragraph4Suffix}${
+    data.feeScheduleItems.length > 0
+      ? `\n\nSummary of Proposed / Confirmed Fees:\n${data.feeScheduleItems
+          .map((item) => `- ${item.label}: ${item.displayText}`)
+          .join('\n')}\nTotal Confirmed Fee: ${data.totalConfirmedDisplay}`
+      : ''
+  }
 
 ${data.paragraph5}
 
@@ -206,6 +211,37 @@ Ing Wang & Co.                                       ………………………
                 <strong>{data.paragraph4Fye}</strong>
                 {data.paragraph4Suffix}
               </p>
+              {data.feeScheduleItems.length > 0 && (
+                <div className="my-3 text-left">
+                  <p className="mb-1.5 text-[12px] font-bold text-[#1A1A1A]">
+                    Summary of Proposed / Confirmed Fees:
+                  </p>
+                  <table className="w-full border-collapse border border-[#1A1A1A] text-[12px] text-[#1A1A1A]">
+                    <thead>
+                      <tr className="border-b border-[#1A1A1A]">
+                        <th className="px-3 py-1.5 text-left font-bold">Fee Description</th>
+                        <th className="px-3 py-1.5 text-right font-bold">Proposed Fee (RM)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {data.feeScheduleItems.map((item) => (
+                        <tr key={item.label} className="border-b border-[#1A1A1A]/40">
+                          <td className="px-3 py-1.5">{item.label}</td>
+                          <td className="px-3 py-1.5 text-right font-bold tabular-nums">
+                            {item.displayText}
+                          </td>
+                        </tr>
+                      ))}
+                      <tr className="border-t border-[#1A1A1A] font-bold">
+                        <td className="px-3 py-1.5">Total Confirmed Fee</td>
+                        <td className="px-3 py-1.5 text-right tabular-nums">
+                          {data.totalConfirmedDisplay}
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              )}
               <p>{data.paragraph5}</p>
               <p>{data.paragraph6}</p>
             </div>

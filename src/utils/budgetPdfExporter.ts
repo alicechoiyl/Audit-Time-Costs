@@ -25,6 +25,7 @@ import {
   getDepartmentLabel,
   getEngagementJobReference,
   getExecutorRateForTier,
+  getOtherFeeDisplayLabel,
   getPriorFeesRowBreakdown,
   getQuotationRowBreakdown,
   getRpg7BasisRank,
@@ -96,7 +97,7 @@ export function formatVariancePercentOnly(variance: FinancialVariance): string {
 }
 
 /**
- * Builds the unified 5-row Side-by-Side Fee Comparison Matrix across Parts B, C & D.
+ * Builds the unified 6-row Side-by-Side Fee Comparison Matrix across Parts B, C & D.
  * Empty/zero cells are always rendered as '—' (never 'N/A').
  */
 export function getSideBySideFeeMatrixRows(
@@ -107,16 +108,25 @@ export function getSideBySideFeeMatrixRows(
   const quotationIssued = Boolean(engagement.quotation.quotation_issued);
   const tuDoneByDept = isAccountsDoneByTu(engagement.tu_confirmed_fees);
 
-  const priorRows = getPriorFeesRowBreakdown(engagement.prior_fees);
-  const quoteRows = getQuotationRowBreakdown(engagement.quotation);
-  const tuRows = getTuConfirmedFeesRowBreakdown(engagement.tu_confirmed_fees);
+  const hasOtherFee = getSelectedTargetFeeCategories(engagement).includes('OTHER_FEE');
+  const otherFeeLabel = getOtherFeeDisplayLabel(engagement.client_info.other_fee_description);
+  const otherFeeOpts = {
+    includeOther: hasOtherFee,
+    otherFeeDescription: engagement.client_info.other_fee_description,
+  };
+
+  const priorRows = getPriorFeesRowBreakdown(engagement.prior_fees, otherFeeOpts);
+  const quoteRows = getQuotationRowBreakdown(engagement.quotation, otherFeeOpts);
+  const tuRows = getTuConfirmedFeesRowBreakdown(engagement.tu_confirmed_fees, otherFeeOpts);
 
   const definitions: Array<{ key: QuotationFeeKey; label: string }> = [
     { key: 'audit', label: 'Audit Fee' },
-    { key: 'compilation', label: 'Compilation Fee' },
+    { key: 'accountancy', label: 'Accountancy Fee' },
+    { key: 'compilation', label: 'Compilation Fee (Unaudit)' },
     { key: 'mbrs', label: 'MBRS Conversion Fee' },
     { key: 'tax', label: 'Tax Fee' },
     { key: 'mitrs', label: 'MITRS Submission Fee' },
+    ...(hasOtherFee ? [{ key: 'other' as const, label: otherFeeLabel }] : []),
   ];
 
   return definitions.map(({ key, label }) => {
@@ -240,7 +250,10 @@ export function getPartnerFeeDeterminationSummary(
   }
 
   const rows = items.map((item) => {
-    const cleanFeeType = getTargetFeeCategoryLabel(item.category);
+    const cleanFeeType = getTargetFeeCategoryLabel(
+      item.category,
+      engagement.client_info.other_fee_description
+    );
     const cleanDisplay =
       item.decisionMode === 'N_A'
         ? '—'
@@ -462,7 +475,11 @@ export function formatPriorYearFeesSummary(engagement: AuditEngagement): string 
   if (engagement.prior_fees.newly_incorporated) {
     return 'Newly Incorporated: Yes';
   }
-  return getPriorFeesRowBreakdown(engagement.prior_fees)
+  const includeOther = getSelectedTargetFeeCategories(engagement).includes('OTHER_FEE');
+  return getPriorFeesRowBreakdown(engagement.prior_fees, {
+    includeOther,
+    otherFeeDescription: engagement.client_info.other_fee_description,
+  })
     .map((row) => `${row.label}: ${row.displayText}`)
     .join('\n');
 }
@@ -472,7 +489,11 @@ export function formatQuotationSummary(engagement: AuditEngagement): string {
   if (!q.quotation_issued) {
     return 'Not Issued';
   }
-  const rows = getQuotationRowBreakdown(q);
+  const includeOther = getSelectedTargetFeeCategories(engagement).includes('OTHER_FEE');
+  const rows = getQuotationRowBreakdown(q, {
+    includeOther,
+    otherFeeDescription: engagement.client_info.other_fee_description,
+  });
   return rows.map((row) => `${row.label}: ${row.displayText}`).join('\n');
 }
 
@@ -1054,7 +1075,10 @@ export function exportAuditFeeComputationPdf(engagement: AuditEngagement): strin
   );
 
   const selectedFeeCategories = getSelectedTargetFeeCategories(engagement);
-  const feeTypesDisplay = getTargetFeeCategoriesLabel(selectedFeeCategories);
+  const feeTypesDisplay = getTargetFeeCategoriesLabel(
+    selectedFeeCategories,
+    engagement.client_info.other_fee_description
+  );
 
   // =========================================================================
   // 1. CLEAN LETTERHEAD & CLIENT PROFILE STRIP
@@ -1062,6 +1086,30 @@ export function exportAuditFeeComputationPdf(engagement: AuditEngagement): strin
   let y = drawFeeComputationLetterhead(doc, engagement, margin);
 
   // 2-Row Compact Client Metadata Box
+  const metadataLabels = isAudit
+    ? [
+        "Company's Name",
+        'Company Registration No.',
+        'Industry Classification',
+        'Year Started Handling Audit',
+      ]
+    : ["Company's Name", 'Industry Classification'];
+  const metadataValues = isAudit
+    ? [
+        engagement.client_info.client_name || 'Untitled Engagement',
+        engagement.client_info.registration_no || '—',
+        engagement.client_info.industry || '—',
+        engagement.client_info.audit_start_year || '—',
+      ]
+    : [
+        engagement.client_info.client_name || 'Untitled Engagement',
+        engagement.client_info.industry || '—',
+      ];
+  const metadataRow0 = metadataLabels.map((label, idx) => ({
+    content: `${label}\n${metadataValues[idx]}`,
+    ...(idx === 0 ? { styles: { fontStyle: 'bold' as const } } : {}),
+  }));
+
   autoTable(doc, {
     startY: y,
     margin: { left: margin, right: margin },
@@ -1075,32 +1123,23 @@ export function exportAuditFeeComputationPdf(engagement: AuditEngagement): strin
       overflow: 'linebreak',
       valign: 'top',
     },
-    columnStyles: {
-      0: { cellWidth: contentWidth * 0.34 },
-      1: { cellWidth: contentWidth * 0.22 },
-      2: { cellWidth: contentWidth * 0.25 },
-      3: { cellWidth: contentWidth * 0.19 },
-    },
+    columnStyles: isAudit
+      ? {
+          0: { cellWidth: contentWidth * 0.34 },
+          1: { cellWidth: contentWidth * 0.22 },
+          2: { cellWidth: contentWidth * 0.25 },
+          3: { cellWidth: contentWidth * 0.19 },
+        }
+      : {
+          0: { cellWidth: contentWidth * 0.58 },
+          1: { cellWidth: contentWidth * 0.42 },
+        },
     body: [
-      [
-        {
-          content: `Company's Name\n${engagement.client_info.client_name || 'Untitled Engagement'}`,
-          styles: { fontStyle: 'bold' },
-        },
-        {
-          content: `Company Registration No.\n${engagement.client_info.registration_no || '—'}`,
-        },
-        {
-          content: `Industry Classification\n${engagement.client_info.industry || '—'}`,
-        },
-        {
-          content: `Year Started Handling Audit\n${engagement.client_info.audit_start_year || '—'}`,
-        },
-      ],
+      metadataRow0,
       [
         {
           content: `Fee Types to be Confirmed:   ${feeTypesDisplay}`,
-          colSpan: 4,
+          colSpan: metadataLabels.length,
           styles: {
             fillColor: PALETTE.creamLight,
             fontStyle: 'bold',
@@ -1111,33 +1150,22 @@ export function exportAuditFeeComputationPdf(engagement: AuditEngagement): strin
       ],
     ],
     didDrawCell: (data) => {
-      // Repaint the 4 Row-0 cells cleanly with a muted micro-label + bold value
+      // Repaint the Row-0 cells cleanly with a muted micro-label + bold value
       if (data.section === 'body' && data.row.index === 0) {
-        const labels = [
-          "Company's Name",
-          'Company Registration No.',
-          'Industry Classification',
-          'Year Started Handling Audit',
-        ];
-        const values = [
-          engagement.client_info.client_name || 'Untitled Engagement',
-          engagement.client_info.registration_no || '—',
-          engagement.client_info.industry || '—',
-          engagement.client_info.audit_start_year || '—',
-        ];
         const idx = data.column.index;
+        if (idx >= metadataLabels.length) return;
         const { x, y: cy, width, height } = data.cell;
         doc.setFillColor(255, 255, 255);
         doc.rect(x + 0.2, cy + 0.2, width - 0.4, height - 0.4, 'F');
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(6.0);
         doc.setTextColor(...PALETTE.slate600);
-        doc.text(labels[idx].toUpperCase(), x + 2.4, cy + 3.4);
+        doc.text(metadataLabels[idx].toUpperCase(), x + 2.4, cy + 3.4);
 
         doc.setFont('helvetica', idx === 0 ? 'bold' : 'normal');
         doc.setFontSize(7.5);
         doc.setTextColor(...PALETTE.charcoal);
-        const valLines = doc.splitTextToSize(values[idx], width - 4.8) as string[];
+        const valLines = doc.splitTextToSize(metadataValues[idx], width - 4.8) as string[];
         doc.text(valLines.slice(0, 2), x + 2.4, cy + 7.1);
       }
     },
@@ -1429,9 +1457,7 @@ export function exportAuditFeeComputationPdf(engagement: AuditEngagement): strin
 
   y = drawSectionHeading(
     doc,
-    isAudit
-      ? 'PARTS B, C & D — UNIFIED FEE COMPARISON MATRIX'
-      : 'PARTS B & C — UNIFIED FEE COMPARISON MATRIX',
+    'PARTS B, C & D — UNIFIED FEE COMPARISON MATRIX',
     margin,
     y
   );
@@ -1441,26 +1467,16 @@ export function exportAuditFeeComputationPdf(engagement: AuditEngagement): strin
   const tuDoneByDept = isAccountsDoneByTu(engagement.tu_confirmed_fees);
   const matrixRows = getSideBySideFeeMatrixRows(engagement);
 
-  const statusStripText = isAudit
-    ? `Newly Incorporated: ${isNewCo ? 'Yes' : 'No'}   ·   Quotation Issued: ${
-        quotationIssued ? 'Yes' : 'No'
-      }   ·   Accounts done by TU dept?: ${tuDoneByDept ? 'Yes' : 'No'}`
-    : `Newly Incorporated: ${isNewCo ? 'Yes' : 'No'}   ·   Quotation Issued: ${
-        quotationIssued ? 'Yes' : 'No'
-      }`;
+  const statusStripText = `Newly Incorporated: ${isNewCo ? 'Yes' : 'No'}   ·   Quotation Issued: ${
+    quotationIssued ? 'Yes' : 'No'
+  }   ·   Accounts done by TU dept?: ${tuDoneByDept ? 'Yes' : 'No'}`;
 
-  const matrixHeaders = isAudit
-    ? [
-        { content: 'Fee Type', styles: { halign: 'left' as const } },
-        { content: 'Last Year (Part B)', styles: { halign: 'right' as const } },
-        { content: 'Quotation (Part C)', styles: { halign: 'right' as const } },
-        { content: 'TU Confirmed (Part D)', styles: { halign: 'right' as const } },
-      ]
-    : [
-        { content: 'Fee Type', styles: { halign: 'left' as const } },
-        { content: 'Last Year (Part B)', styles: { halign: 'right' as const } },
-        { content: 'Quotation (Part C)', styles: { halign: 'right' as const } },
-      ];
+  const matrixHeaders = [
+    { content: 'Fee Type', styles: { halign: 'left' as const } },
+    { content: 'Last Year (Part B)', styles: { halign: 'right' as const } },
+    { content: 'Quotation (Part C)', styles: { halign: 'right' as const } },
+    { content: 'TU Confirmed (Part D)', styles: { halign: 'right' as const } },
+  ];
 
   const matrixBody = matrixRows.map((row) => {
     const partBCell = {
@@ -1484,9 +1500,7 @@ export function exportAuditFeeComputationPdf(engagement: AuditEngagement): strin
         : { fontStyle: 'bold' as const, textColor: PALETTE.inkDark },
     };
 
-    return isAudit
-      ? [row.label, partBCell, partCCell, partDCell]
-      : [row.label, partBCell, partCCell];
+    return [row.label, partBCell, partCCell, partDCell];
   });
 
   autoTable(doc, {
@@ -1512,23 +1526,17 @@ export function exportAuditFeeComputationPdf(engagement: AuditEngagement): strin
     alternateRowStyles: {
       fillColor: PALETTE.creamLight,
     },
-    columnStyles: isAudit
-      ? {
-          0: { cellWidth: contentWidth * 0.31, fontStyle: 'bold', halign: 'left' },
-          1: { cellWidth: contentWidth * 0.23, halign: 'right' },
-          2: { cellWidth: contentWidth * 0.23, halign: 'right' },
-          3: { cellWidth: contentWidth * 0.23, halign: 'right' },
-        }
-      : {
-          0: { cellWidth: contentWidth * 0.42, fontStyle: 'bold', halign: 'left' },
-          1: { cellWidth: contentWidth * 0.29, halign: 'right' },
-          2: { cellWidth: contentWidth * 0.29, halign: 'right' },
-        },
+    columnStyles: {
+      0: { cellWidth: contentWidth * 0.31, fontStyle: 'bold', halign: 'left' },
+      1: { cellWidth: contentWidth * 0.23, halign: 'right' },
+      2: { cellWidth: contentWidth * 0.23, halign: 'right' },
+      3: { cellWidth: contentWidth * 0.23, halign: 'right' },
+    },
     head: [
       [
         {
           content: statusStripText,
-          colSpan: isAudit ? 4 : 3,
+          colSpan: 4,
           styles: {
             fillColor: PALETTE.creamLight,
             textColor: PALETTE.charcoal,

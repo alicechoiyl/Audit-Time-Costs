@@ -118,6 +118,7 @@ export interface ActiveFeePoolBreakdown {
  */
 export function computeActiveFeePoolBreakdown(eng: {
   department?: Department;
+  client_info?: Partial<AuditEngagement['client_info']>;
   financials?: Partial<AuditEngagement['financials']>;
   prior_fees: AuditEngagement['prior_fees'];
   quotation: AuditEngagement['quotation'];
@@ -142,7 +143,12 @@ export function computeActiveFeePoolBreakdown(eng: {
 
   // A. Effective Audit Fee
   const quotedAudit = Math.max(0, Number(eng.quotation.fixed_audit_fee) || 0);
-  const isAuditApplicable = dept === 'AUDIT' || pyAuditRaw > 0 || quotedAudit > 0;
+  const isAuditSelected =
+    (Array.isArray(eng.client_info?.target_fee_categories) &&
+      eng.client_info.target_fee_categories.includes('AUDIT_FEE')) ||
+    eng.client_info?.target_fee_category === 'AUDIT_FEE';
+  const isAuditApplicable =
+    dept === 'AUDIT' || isAuditSelected || pyAuditRaw > 0 || quotedAudit > 0;
 
   let effectiveAuditFee = 0;
   let auditSourceLabel = 'N/A';
@@ -171,12 +177,12 @@ export function computeActiveFeePoolBreakdown(eng: {
   let compilationSourceLabel = 'N/A';
   if (compilationIsFixedQuote && quotedCompilation > 0) {
     effectiveCompilationFee = quotedCompilation;
-    compilationSourceLabel = `Quoted Compilation Fee (${formatRM(quotedCompilation)})`;
+    compilationSourceLabel = `Quoted Compilation Fee (Unaudit) (${formatRM(quotedCompilation)})`;
   } else {
     effectiveCompilationFee = pyCompilation;
     compilationSourceLabel = eng.prior_fees.newly_incorporated
       ? 'Newly Incorporated (RM 0)'
-      : `Last Year Compilation (${formatRM(pyCompilation)})`;
+      : `Last Year Compilation (Unaudit) (${formatRM(pyCompilation)})`;
   }
 
   // C. Effective Service Fee (Audit OR Compilation — Never Both)
@@ -1069,11 +1075,19 @@ export const TARGET_FEE_CATEGORY_OPTIONS: {
     isOptionalStatusFee: false,
   },
   {
+    value: 'ACCOUNTANCY_FEE',
+    label: 'Accountancy Fee',
+    shortLabel: 'Confirmed CY Accountancy Fee',
+    pdfRowLabel: 'Confirmed Current Year Accountancy Fee (RM)',
+    inputLabel: 'Current Year Accountancy Fee (RM)',
+    isOptionalStatusFee: true,
+  },
+  {
     value: 'COMPILATION_FEE',
-    label: 'Compilation Fee',
-    shortLabel: 'Confirmed CY Compilation Fee',
-    pdfRowLabel: 'Confirmed Current Year Compilation Fee (RM)',
-    inputLabel: 'Current Year Compilation Fee (RM) *',
+    label: 'Compilation Fee (Unaudit)',
+    shortLabel: 'Confirmed CY Compilation Fee (Unaudit)',
+    pdfRowLabel: 'Confirmed Current Year Compilation Fee (Unaudit) (RM)',
+    inputLabel: 'Current Year Compilation Fee (Unaudit) (RM) *',
     isOptionalStatusFee: false,
   },
   {
@@ -1100,9 +1114,22 @@ export const TARGET_FEE_CATEGORY_OPTIONS: {
     inputLabel: 'MITRS Submission Fee (RM)',
     isOptionalStatusFee: true,
   },
+  {
+    value: 'OTHER_FEE',
+    label: 'Others',
+    shortLabel: 'Others',
+    pdfRowLabel: 'Confirmed Others Fee (RM)',
+    inputLabel: 'Others Fee (RM)',
+    isOptionalStatusFee: true,
+  },
 ];
 
 const TARGET_FEE_ORDER: TargetFeeCategory[] = TARGET_FEE_CATEGORY_OPTIONS.map((o) => o.value);
+
+export function getOtherFeeDisplayLabel(otherFeeDescription?: string | null): string {
+  const trimmed = (otherFeeDescription || '').trim();
+  return trimmed ? `Others: ${trimmed}` : 'Others';
+}
 
 export function sortTargetFeeCategories(categories: TargetFeeCategory[]): TargetFeeCategory[] {
   const set = new Set(categories);
@@ -1131,23 +1158,29 @@ export function getEffectiveTargetFeeCategory(
 ): TargetFeeCategory | null {
   const selected = getSelectedTargetFeeCategories(engagement);
   if (selected.includes('AUDIT_FEE')) return 'AUDIT_FEE';
+  if (selected.includes('ACCOUNTANCY_FEE')) return 'ACCOUNTANCY_FEE';
   if (selected.includes('COMPILATION_FEE')) return 'COMPILATION_FEE';
   return selected[0] ?? engagement.client_info.target_fee_category ?? null;
 }
 
 export function getTargetFeeCategoryLabel(
-  category: TargetFeeCategory | null | undefined
+  category: TargetFeeCategory | null | undefined,
+  otherFeeDescription?: string | null
 ): string {
+  if (category === 'OTHER_FEE') {
+    return getOtherFeeDisplayLabel(otherFeeDescription);
+  }
   const found = TARGET_FEE_CATEGORY_OPTIONS.find((o) => o.value === category);
   return found ? found.label : 'Not Selected';
 }
 
 export function getTargetFeeCategoriesLabel(
-  categories: TargetFeeCategory[] | null | undefined
+  categories: TargetFeeCategory[] | null | undefined,
+  otherFeeDescription?: string | null
 ): string {
   if (!categories || categories.length === 0) return 'Not Selected';
   return sortTargetFeeCategories(categories)
-    .map((c) => getTargetFeeCategoryLabel(c))
+    .map((c) => getTargetFeeCategoryLabel(c, otherFeeDescription))
     .join(' · ');
 }
 
@@ -1222,8 +1255,24 @@ export function getConfirmedFeeBreakdown(
   const selected = getSelectedTargetFeeCategories(engagement);
   const activeSet = new Set<TargetFeeCategory>(selected);
 
-  // Preserve legacy approved optional fee values on older engagements that didn't store them in target_fee_categories
+  // Preserve approved fee values across all 6 standardized categories
   if (isApproved) {
+    if (
+      (engagement.approvals.decided_cy_audit_fee &&
+        engagement.approvals.decided_cy_audit_fee > 0) ||
+      engagement.approvals.decided_cy_audit_status === 'TO_BE_DECIDED' ||
+      engagement.approvals.decided_cy_audit_status === 'RANGE'
+    ) {
+      activeSet.add('AUDIT_FEE');
+    }
+    if (
+      (engagement.approvals.decided_cy_accountancy_fee &&
+        engagement.approvals.decided_cy_accountancy_fee > 0) ||
+      engagement.approvals.decided_cy_accountancy_status === 'TO_BE_DECIDED' ||
+      engagement.approvals.decided_cy_accountancy_status === 'RANGE'
+    ) {
+      activeSet.add('ACCOUNTANCY_FEE');
+    }
     if (
       (engagement.approvals.decided_mbrs_fee && engagement.approvals.decided_mbrs_fee > 0) ||
       engagement.approvals.decided_mbrs_status === 'TO_BE_DECIDED' ||
@@ -1245,11 +1294,20 @@ export function getConfirmedFeeBreakdown(
     ) {
       activeSet.add('MITRS_SUBMISSION_FEE');
     }
+    if (
+      (engagement.approvals.decided_other_fee && engagement.approvals.decided_other_fee > 0) ||
+      engagement.approvals.decided_other_status === 'TO_BE_DECIDED' ||
+      engagement.approvals.decided_other_status === 'RANGE'
+    ) {
+      activeSet.add('OTHER_FEE');
+    }
   }
 
   const orderedCategories = sortTargetFeeCategories(Array.from(activeSet));
   const hasAudit = activeSet.has('AUDIT_FEE');
+  const hasAccountancy = activeSet.has('ACCOUNTANCY_FEE');
   const hasCompilation = activeSet.has('COMPILATION_FEE');
+  const otherLabel = getOtherFeeDisplayLabel(engagement.client_info.other_fee_description);
 
   const resolveUnifiedCategory = (
     cat: TargetFeeCategory,
@@ -1260,7 +1318,16 @@ export function getConfirmedFeeBreakdown(
     rawSource: PartnerFeeSourceTag | undefined,
     isPrimaryCategory: boolean
   ): ConfirmedFeeLineItem => {
-    const meta = TARGET_FEE_CATEGORY_OPTIONS.find((o) => o.value === cat)!;
+    const baseMeta = TARGET_FEE_CATEGORY_OPTIONS.find((o) => o.value === cat)!;
+    const meta =
+      cat === 'OTHER_FEE'
+        ? {
+            ...baseMeta,
+            label: otherLabel,
+            shortLabel: otherLabel,
+            pdfRowLabel: `Confirmed ${otherLabel} (RM)`,
+          }
+        : baseMeta;
 
     if (!isApproved) {
       return {
@@ -1400,6 +1467,18 @@ export function getConfirmedFeeBreakdown(
       );
     }
 
+    if (cat === 'ACCOUNTANCY_FEE') {
+      return resolveUnifiedCategory(
+        cat,
+        engagement.approvals.decided_cy_accountancy_fee,
+        engagement.approvals.decided_cy_accountancy_status,
+        engagement.approvals.decided_cy_accountancy_range_min,
+        engagement.approvals.decided_cy_accountancy_range_max,
+        engagement.approvals.decided_cy_accountancy_source,
+        false
+      );
+    }
+
     if (cat === 'COMPILATION_FEE') {
       const compStatus =
         engagement.approvals.decided_cy_compilation_status ??
@@ -1455,19 +1534,31 @@ export function getConfirmedFeeBreakdown(
       );
     }
 
+    if (cat === 'MITRS_SUBMISSION_FEE') {
+      return resolveUnifiedCategory(
+        cat,
+        engagement.approvals.decided_mitrs_fee,
+        engagement.approvals.decided_mitrs_status,
+        engagement.approvals.decided_mitrs_range_min,
+        engagement.approvals.decided_mitrs_range_max,
+        engagement.approvals.decided_mitrs_source,
+        false
+      );
+    }
+
     return resolveUnifiedCategory(
       cat,
-      engagement.approvals.decided_mitrs_fee,
-      engagement.approvals.decided_mitrs_status,
-      engagement.approvals.decided_mitrs_range_min,
-      engagement.approvals.decided_mitrs_range_max,
-      engagement.approvals.decided_mitrs_source,
+      engagement.approvals.decided_other_fee,
+      engagement.approvals.decided_other_status,
+      engagement.approvals.decided_other_range_min,
+      engagement.approvals.decided_other_range_max,
+      engagement.approvals.decided_other_source,
       false
     );
   });
 
   // Fallback if Accounts/Finance engagement has no categories selected yet
-  if (items.length === 0 && !hasAudit && !hasCompilation) {
+  if (items.length === 0 && !hasAudit && !hasAccountancy && !hasCompilation) {
     const resolvedFallback = resolveUnifiedCategory(
       'AUDIT_FEE',
       engagement.approvals.decided_cy_audit_fee,
@@ -1520,7 +1611,19 @@ export function getConfirmedFeeBreakdown(
   };
 }
 
-export type QuotationFeeKey = 'audit' | 'compilation' | 'mbrs' | 'tax' | 'mitrs';
+export type QuotationFeeKey =
+  | 'audit'
+  | 'accountancy'
+  | 'compilation'
+  | 'mbrs'
+  | 'tax'
+  | 'mitrs'
+  | 'other';
+
+export interface OtherFeeBreakdownOptions {
+  includeOther?: boolean;
+  otherFeeDescription?: string | null;
+}
 
 export interface QuotationRowItem {
   key: QuotationFeeKey;
@@ -1543,6 +1646,12 @@ export function isQuotationRowRange(
     case 'audit':
       if (typeof quotation.audit_is_range === 'boolean') return quotation.audit_is_range;
       return legacyRange && (quotation.range_audit_min > 0 || quotation.range_audit_max > 0);
+    case 'accountancy':
+      if (typeof quotation.accountancy_is_range === 'boolean') return quotation.accountancy_is_range;
+      return (
+        legacyRange &&
+        ((quotation.range_accountancy_min || 0) > 0 || (quotation.range_accountancy_max || 0) > 0)
+      );
     case 'compilation':
       if (typeof quotation.compilation_is_range === 'boolean') return quotation.compilation_is_range;
       return (
@@ -1564,11 +1673,18 @@ export function isQuotationRowRange(
         legacyRange &&
         ((quotation.range_mitrs_min || 0) > 0 || (quotation.range_mitrs_max || 0) > 0)
       );
+    case 'other':
+      if (typeof quotation.other_is_range === 'boolean') return quotation.other_is_range;
+      return (
+        legacyRange &&
+        ((quotation.range_other_min || 0) > 0 || (quotation.range_other_max || 0) > 0)
+      );
   }
 }
 
 export function getQuotationRowBreakdown(
-  quotation: AuditEngagement['quotation']
+  quotation: AuditEngagement['quotation'],
+  options?: OtherFeeBreakdownOptions
 ): QuotationRowItem[] {
   const rows: Array<{
     key: QuotationFeeKey;
@@ -1589,10 +1705,19 @@ export function getQuotationRowBreakdown(
       rangeMax: Math.max(0, Number(quotation.range_audit_max) || 0),
     },
     {
+      key: 'accountancy',
+      label: 'Quoted Accountancy Fee',
+      tableLabel: 'Quoted Accountancy Fee (RM)',
+      shortLabel: 'Accountancy',
+      fixedAmount: Math.max(0, Number(quotation.fixed_accountancy_fee) || 0),
+      rangeMin: Math.max(0, Number(quotation.range_accountancy_min) || 0),
+      rangeMax: Math.max(0, Number(quotation.range_accountancy_max) || 0),
+    },
+    {
       key: 'compilation',
-      label: 'Quoted Compilation Fee',
-      tableLabel: 'Quoted Compilation Fee (RM)',
-      shortLabel: 'Compilation',
+      label: 'Quoted Compilation Fee (Unaudit)',
+      tableLabel: 'Quoted Compilation Fee (Unaudit) (RM)',
+      shortLabel: 'Compilation (Unaudit)',
       fixedAmount: Math.max(0, Number(quotation.fixed_compilation_fee) || 0),
       rangeMin: Math.max(0, Number(quotation.range_compilation_min) || 0),
       rangeMax: Math.max(0, Number(quotation.range_compilation_max) || 0),
@@ -1626,6 +1751,19 @@ export function getQuotationRowBreakdown(
     },
   ];
 
+  if (options?.includeOther) {
+    const otherLabel = getOtherFeeDisplayLabel(options.otherFeeDescription);
+    rows.push({
+      key: 'other',
+      label: `Quoted ${otherLabel}`,
+      tableLabel: `Quoted ${otherLabel} (RM)`,
+      shortLabel: otherLabel,
+      fixedAmount: Math.max(0, Number(quotation.fixed_other_fee) || 0),
+      rangeMin: Math.max(0, Number(quotation.range_other_min) || 0),
+      rangeMax: Math.max(0, Number(quotation.range_other_max) || 0),
+    });
+  }
+
   return rows.map((row) => {
     const isRange = isQuotationRowRange(quotation, row.key);
     const displayText = isRange
@@ -1654,7 +1792,8 @@ export interface StandardizedFeeRowItem {
 }
 
 export function getPriorFeesRowBreakdown(
-  priorFees: AuditEngagement['prior_fees']
+  priorFees: AuditEngagement['prior_fees'],
+  options?: OtherFeeBreakdownOptions
 ): StandardizedFeeRowItem[] {
   const isNewCo = Boolean(priorFees.newly_incorporated);
   const rows: Array<{
@@ -1675,10 +1814,18 @@ export function getPriorFeesRowBreakdown(
       isNa: isNewCo,
     },
     {
+      key: 'accountancy',
+      label: 'Last Year Accountancy Fee',
+      tableLabel: 'Last Year Accountancy Fee (RM)',
+      shortLabel: 'Accountancy',
+      amount: isNewCo ? 0 : Math.max(0, Number(priorFees.py_accountancy_fee) || 0),
+      isNa: isNewCo,
+    },
+    {
       key: 'compilation',
-      label: 'Last Year Compilation Fee',
-      tableLabel: 'Last Year Compilation Fee (RM)',
-      shortLabel: 'Compilation',
+      label: 'Last Year Compilation Fee (Unaudit)',
+      tableLabel: 'Last Year Compilation Fee (Unaudit) (RM)',
+      shortLabel: 'Compilation (Unaudit)',
       amount: isNewCo ? 0 : Math.max(0, Number(priorFees.py_compilation_fee) || 0),
       isNa: isNewCo,
     },
@@ -1716,6 +1863,18 @@ export function getPriorFeesRowBreakdown(
     },
   ];
 
+  if (options?.includeOther) {
+    const otherLabel = getOtherFeeDisplayLabel(options.otherFeeDescription);
+    rows.push({
+      key: 'other',
+      label: `Last Year ${otherLabel}`,
+      tableLabel: `Last Year ${otherLabel} (RM)`,
+      shortLabel: otherLabel,
+      amount: isNewCo ? 0 : Math.max(0, Number(priorFees.py_other_fee) || 0),
+      isNa: isNewCo || Boolean(priorFees.other_na),
+    });
+  }
+
   return rows.map(({ naLabel, ...row }) => ({
     ...row,
     displayText: row.isNa
@@ -1735,15 +1894,18 @@ export function isAccountsDoneByTu(
   if (!tuFees) return false;
   return (
     (!tuFees.audit_fee_na && (Number(tuFees.audit_fee) || 0) > 0) ||
+    (!tuFees.accountancy_fee_na && (Number(tuFees.accountancy_fee) || 0) > 0) ||
     (!tuFees.compilation_fee_na && (Number(tuFees.compilation_fee) || 0) > 0) ||
     (Number(tuFees.mbrs_fee) || 0) > 0 ||
     (!tuFees.tax_fee_na && (Number(tuFees.tax_fee) || 0) > 0) ||
-    (Number(tuFees.mitrs_fee) || 0) > 0
+    (Number(tuFees.mitrs_fee) || 0) > 0 ||
+    (Number(tuFees.other_fee) || 0) > 0
   );
 }
 
 export function getTuConfirmedFeesRowBreakdown(
-  tuFees?: AuditEngagement['tu_confirmed_fees']
+  tuFees?: AuditEngagement['tu_confirmed_fees'],
+  options?: OtherFeeBreakdownOptions
 ): StandardizedFeeRowItem[] {
   const rows: Array<{
     key: QuotationFeeKey;
@@ -1762,10 +1924,18 @@ export function getTuConfirmedFeesRowBreakdown(
       isNa: Boolean(tuFees?.audit_fee_na),
     },
     {
+      key: 'accountancy',
+      label: 'TU Confirmed Accountancy Fee',
+      tableLabel: 'TU Confirmed Current Year Accountancy Fee (RM)',
+      shortLabel: 'Accountancy',
+      amount: Math.max(0, Number(tuFees?.accountancy_fee) || 0),
+      isNa: Boolean(tuFees?.accountancy_fee_na),
+    },
+    {
       key: 'compilation',
-      label: 'TU Confirmed Compilation Fee',
-      tableLabel: 'TU Confirmed Current Year Compilation Fee (RM)',
-      shortLabel: 'Compilation',
+      label: 'TU Confirmed Compilation Fee (Unaudit)',
+      tableLabel: 'TU Confirmed Current Year Compilation Fee (Unaudit) (RM)',
+      shortLabel: 'Compilation (Unaudit)',
       amount: Math.max(0, Number(tuFees?.compilation_fee) || 0),
       isNa: Boolean(tuFees?.compilation_fee_na),
     },
@@ -1794,6 +1964,18 @@ export function getTuConfirmedFeesRowBreakdown(
       isNa: false,
     },
   ];
+
+  if (options?.includeOther) {
+    const otherLabel = getOtherFeeDisplayLabel(options.otherFeeDescription);
+    rows.push({
+      key: 'other',
+      label: `TU Confirmed ${otherLabel}`,
+      tableLabel: `TU Confirmed Current Year ${otherLabel} (RM)`,
+      shortLabel: otherLabel,
+      amount: Math.max(0, Number(tuFees?.other_fee) || 0),
+      isNa: false,
+    });
+  }
 
   return rows.map((row) => ({
     ...row,

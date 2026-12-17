@@ -55,6 +55,7 @@ import {
   getDepartmentLabel,
   getEngagementJobReference,
   getExecutorRateForTier,
+  getOtherFeeDisplayLabel,
   getRpg7BasisRank,
   getSelectedTargetFeeCategories,
   getStatusLabel,
@@ -70,7 +71,12 @@ import {
   createEmpty26Sections,
   INDUSTRY_OPTIONS,
 } from '../data/roster';
-import { evaluateEngagementAccess, hasEngagementRole } from '../utils/permissions';
+import {
+  evaluateEngagementAccess,
+  getAllowedDepartmentsForCreation,
+  hasEngagementRole,
+  isDepartmentAllowedForUser,
+} from '../utils/permissions';
 import {
   extractFinancialsFromEngagementDocs,
   verifyEngagementDocsWithAi,
@@ -163,14 +169,14 @@ const DOC_CATEGORY_LABELS: Record<DocumentCategory, string> = {
   CY_DRAFT_FS: 'CY Draft FS / Trial Balance / SOFP / SOCI',
   PY_AUDITED_FS: 'PY Audited Financial Statements',
   PY_AUDIT_INVOICE: 'Audit Fee Invoice',
-  PY_COMPILATION_INVOICE: 'Compilation Fee Invoice',
+  PY_COMPILATION_INVOICE: 'Compilation Fee (Unaudit) Invoice',
   PY_MBRS_INVOICE: 'MBRS Conversion Fee Invoice',
   PY_TAX_INVOICE: 'Tax Fee Invoice',
   PY_MITRS_INVOICE: 'MITRS Submission Fee Invoice',
   PY_INVOICE_FEE_NOTE: 'Combined Invoice',
   CY_QUOTATION: 'CY Quotation',
   TU_AUDIT_CONFIRMATION: 'Audit Fee Confirmation',
-  TU_COMPILATION_CONFIRMATION: 'Compilation Fee Confirmation',
+  TU_COMPILATION_CONFIRMATION: 'Compilation Fee (Unaudit) Confirmation',
   TU_MBRS_CONFIRMATION: 'MBRS Conversion Fee Confirmation',
   TU_TAX_CONFIRMATION: 'Tax Fee Confirmation',
   TU_MITRS_CONFIRMATION: 'MITRS Submission Fee Confirmation',
@@ -243,7 +249,29 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
     reason: string;
   } | null>(null);
 
+  const allowedDepartments = useMemo(
+    () => getAllowedDepartmentsForCreation(currentUser),
+    [currentUser]
+  );
+
+  const selectedFeeCategories = getSelectedTargetFeeCategories(engagement);
+  const isOtherFeeSelected = selectedFeeCategories.includes('OTHER_FEE');
+  const otherFeeDisplayLabel = getOtherFeeDisplayLabel(engagement.client_info.other_fee_description);
+  const missingOtherFeeName =
+    isOtherFeeSelected && !engagement.client_info.other_fee_description?.trim();
+
   const handleExplicitSaveDraft = () => {
+    if (
+      engagement.status === 'DRAFT' &&
+      !isDepartmentAllowedForUser(currentUser, engagement.department)
+    ) {
+      onSaveDraft(engagement);
+      return;
+    }
+    if (missingOtherFeeName) {
+      onSaveDraft(engagement);
+      return;
+    }
     onSaveDraft(engagement);
     setLastSavedAt(
       new Date().toLocaleTimeString('en-MY', { hour: '2-digit', minute: '2-digit' })
@@ -332,6 +360,7 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
 
   const handleDepartmentChange = (dept: Department) => {
     if (readOnly || engagement.status !== 'DRAFT') return;
+    if (!isDepartmentAllowedForUser(currentUser, dept)) return;
     const sections =
       dept === 'AUDIT' ? createEmpty26Sections() : createAccountsFinanceSections(dept);
     const next = recalcWithBudget({
@@ -663,26 +692,30 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                   ext.quoted_compilation_fee || engagement.quotation.fixed_compilation_fee || 0,
               }
             : engagement.quotation,
-        tu_confirmed_fees: isAudit
-          ? {
-              audit_fee_na: Boolean(engagement.tu_confirmed_fees?.audit_fee_na),
-              audit_fee:
-                !engagement.tu_confirmed_fees?.audit_fee_na && ext.tu_confirmed_audit_fee
-                  ? ext.tu_confirmed_audit_fee
-                  : engagement.tu_confirmed_fees?.audit_fee ?? 0,
-              tax_fee_na: Boolean(engagement.tu_confirmed_fees?.tax_fee_na),
-              tax_fee:
-                !engagement.tu_confirmed_fees?.tax_fee_na && ext.tu_confirmed_tax_fee
-                  ? ext.tu_confirmed_tax_fee
-                  : engagement.tu_confirmed_fees?.tax_fee ?? 0,
-              compilation_fee_na: Boolean(engagement.tu_confirmed_fees?.compilation_fee_na),
-              compilation_fee:
-                !engagement.tu_confirmed_fees?.compilation_fee_na &&
-                ext.tu_confirmed_compilation_fee
-                  ? ext.tu_confirmed_compilation_fee
-                  : engagement.tu_confirmed_fees?.compilation_fee ?? 0,
-            }
-          : engagement.tu_confirmed_fees,
+        tu_confirmed_fees: {
+          accounts_done_by_tu: Boolean(engagement.tu_confirmed_fees?.accounts_done_by_tu),
+          audit_fee_na: Boolean(engagement.tu_confirmed_fees?.audit_fee_na),
+          audit_fee:
+            !engagement.tu_confirmed_fees?.audit_fee_na && ext.tu_confirmed_audit_fee
+              ? ext.tu_confirmed_audit_fee
+              : engagement.tu_confirmed_fees?.audit_fee ?? 0,
+          accountancy_fee_na: Boolean(engagement.tu_confirmed_fees?.accountancy_fee_na),
+          accountancy_fee: engagement.tu_confirmed_fees?.accountancy_fee ?? 0,
+          compilation_fee_na: Boolean(engagement.tu_confirmed_fees?.compilation_fee_na),
+          compilation_fee:
+            !engagement.tu_confirmed_fees?.compilation_fee_na &&
+            ext.tu_confirmed_compilation_fee
+              ? ext.tu_confirmed_compilation_fee
+              : engagement.tu_confirmed_fees?.compilation_fee ?? 0,
+          mbrs_fee: engagement.tu_confirmed_fees?.mbrs_fee ?? 0,
+          tax_fee_na: Boolean(engagement.tu_confirmed_fees?.tax_fee_na),
+          tax_fee:
+            !engagement.tu_confirmed_fees?.tax_fee_na && ext.tu_confirmed_tax_fee
+              ? ext.tu_confirmed_tax_fee
+              : engagement.tu_confirmed_fees?.tax_fee ?? 0,
+          mitrs_fee: engagement.tu_confirmed_fees?.mitrs_fee ?? 0,
+          other_fee: engagement.tu_confirmed_fees?.other_fee ?? 0,
+        },
       });
       onUpdateEngagement(next);
       setExtractNotes(ext.extraction_notes || 'Financial figures extracted successfully via Gemini 2.5 Flash.');
@@ -918,30 +951,38 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
     matchesDeptAndRole(s, 'FINAL_REVIEWER', assignedFinalReviewerIds)
   );
 
+  const hasExecutorAssigned = assignedExecutorIds.length > 0;
+  const hasFirstReviewerAssigned = assignedFirstReviewerIds.length > 0;
+  const hasSecondReviewerAssigned = assignedSecondReviewerIds.length > 0;
+  const hasAnyReviewerAssigned = hasFirstReviewerAssigned || hasSecondReviewerAssigned;
+  const hasFinalReviewerAssigned = assignedFinalReviewerIds.length > 0;
+
   const missingTeamSlots: string[] = [];
-  if (assignedExecutorIds.length === 0) missingTeamSlots.push('Executor');
-  if (assignedFirstReviewerIds.length === 0) {
-    missingTeamSlots.push('1st Reviewer (Supervisor)');
+  if (!hasExecutorAssigned) missingTeamSlots.push('Executor');
+  if (!hasAnyReviewerAssigned) {
+    missingTeamSlots.push('1st Reviewer (Supervisor) or 2nd Reviewer (Manager)');
   }
-  if (assignedSecondReviewerIds.length === 0) {
-    missingTeamSlots.push('2nd Reviewer (Manager)');
-  }
-  if (assignedFinalReviewerIds.length === 0) {
+  if (!hasFinalReviewerAssigned) {
     missingTeamSlots.push('Final Reviewer (Partner)');
   }
-  const assignedTeamSlotsCount = 4 - missingTeamSlots.length;
+  const assignedTeamSlotsCount =
+    (hasExecutorAssigned ? 1 : 0) +
+    (hasFirstReviewerAssigned ? 1 : 0) +
+    (hasSecondReviewerAssigned ? 1 : 0) +
+    (hasFinalReviewerAssigned ? 1 : 0);
   const missingEngagementTeam = isAudit && missingTeamSlots.length > 0;
 
   const jobRef = getEngagementJobReference(engagement);
   const sanitizedAuditFileNumber = sanitizeAuditFileNumber(engagement.client_info.file_number);
   const missingAuditFileNumber = isAudit && !sanitizedAuditFileNumber;
-  const missingFeeCategory = getSelectedTargetFeeCategories(engagement).length === 0;
+  const missingFeeCategory = selectedFeeCategories.length === 0;
 
   const canSubmitValidation =
     Boolean(engagement.client_info.client_name.trim()) &&
     Boolean(engagement.client_info.fye_date) &&
     !missingAuditFileNumber &&
     !missingFeeCategory &&
+    !missingOtherFeeName &&
     !missingEngagementTeam &&
     !isOverCap;
 
@@ -980,15 +1021,28 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
 
         <div className="flex flex-wrap items-center gap-2">
           {engagement.status === 'DRAFT' && !readOnly && (
-            <select
-              value={engagement.department}
-              onChange={(e) => handleDepartmentChange(e.target.value as Department)}
-              className="rounded-md border border-[#303841]/25 bg-[#EFE8DD]/40 px-2.5 py-1.5 text-xs font-semibold text-[#303841]"
-            >
-              <option value="AUDIT">Department: Audit</option>
-              <option value="ACCOUNTS">Department: Accounts</option>
-              <option value="FINANCE">Department: Finance</option>
-            </select>
+            allowedDepartments.length > 1 &&
+            allowedDepartments.includes(engagement.department) ? (
+              <select
+                value={engagement.department}
+                onChange={(e) => handleDepartmentChange(e.target.value as Department)}
+                className="rounded-md border border-[#303841]/25 bg-[#EFE8DD]/40 px-2.5 py-1.5 text-xs font-semibold text-[#303841]"
+              >
+                {allowedDepartments.map((dept) => (
+                  <option key={dept} value={dept}>
+                    Department: {getDepartmentLabel(dept)}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span
+                title="Locked to your assigned department"
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#303841]/20 bg-[#EFE8DD]/55 px-2.5 py-1.5 text-xs font-semibold text-[#303841]"
+              >
+                <Lock className="h-3 w-3 text-[#303841]/60" />
+                Department: {getDepartmentLabel(engagement.department)}
+              </span>
+            )
           )}
 
           {access.canEditDraft && (
@@ -1207,7 +1261,10 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
         )}
 
       {/* Job Commencement Profile (Client & Engagement Metadata Only) */}
-      <section className="rounded-lg border border-[#303841]/15 bg-white overflow-hidden">
+      <section
+        id="section-job-profile"
+        className="scroll-mt-6 rounded-lg border border-[#303841]/15 bg-white overflow-hidden"
+      >
         <div className="bg-[#303841] px-6 py-3.5 text-white flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-sm font-bold">
@@ -1376,7 +1433,10 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                             );
                             const primaryFallback =
                               nextCategories.find(
-                                (c) => c === 'AUDIT_FEE' || c === 'COMPILATION_FEE'
+                                (c) =>
+                                  c === 'AUDIT_FEE' ||
+                                  c === 'ACCOUNTANCY_FEE' ||
+                                  c === 'COMPILATION_FEE'
                               ) ?? nextCategories[0];
                             onUpdateEngagement({
                               ...engagement,
@@ -1394,11 +1454,43 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                     );
                   })}
                 </div>
+                {isOtherFeeSelected && (
+                  <div className="pt-2.5 border-t border-[#303841]/12 space-y-1">
+                    <label className="block text-xs font-semibold text-[#303841]">
+                      Specify Other Fee Name *
+                    </label>
+                    <input
+                      type="text"
+                      disabled={readOnly}
+                      value={engagement.client_info.other_fee_description || ''}
+                      onChange={(e) =>
+                        onUpdateEngagement({
+                          ...engagement,
+                          client_info: {
+                            ...engagement.client_info,
+                            other_fee_description: e.target.value,
+                          },
+                        })
+                      }
+                      placeholder="e.g. Secretarial Fee, SSM Filing Fee, Special Review Fee"
+                      className={`w-full rounded-md border bg-white px-3 py-2 text-xs text-[#303841] placeholder:text-[#94A3B8] focus:outline-none disabled:bg-[#EFE8DD]/40 ${
+                        missingOtherFeeName
+                          ? 'border-[#DC2626] ring-1 ring-[#DC2626]/25 focus:border-[#DC2626]'
+                          : 'border-[#303841]/25 focus:border-[#76ABAE]'
+                      }`}
+                    />
+                    {missingOtherFeeName && (
+                      <p className="text-[11px] font-semibold text-[#DC2626]">
+                        Please specify the fee name for &ldquo;Others&rdquo;.
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
             );
           })()}
 
-          {/* Mandatory Engagement Team Assignment (Audit Only — Hidden for Accounts & Finance) */}
+          {/* Engagement Team Assignment (Audit Only — Hidden for Accounts & Finance) */}
           {isAudit && (
           <div className="rounded-md border border-[#303841]/15 bg-[#EFE8DD]/25 p-4 space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2DDD5] pb-2.5">
@@ -1407,14 +1499,14 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                   Engagement Team *
                 </p>
                 <p className="text-[11px] text-[#303841]/65">
-                  Tick at least one active {getDepartmentLabel(engagement.department)} staff member in each of the 4 mandatory slots. Controls row-level visibility, Independence e-sign, and Time Cost Ledger rates.
+                  Assign Executor, Final Reviewer (Partner), and at least one Reviewer (Supervisor and/or Manager). Controls row-level visibility, Independence e-sign, and Time Cost Ledger rates.
                 </p>
               </div>
               <span
                 title={
                   missingEngagementTeam
                     ? `Missing: ${missingTeamSlots.join(', ')}`
-                    : 'All 4 mandatory engagement team slots assigned'
+                    : `Team complete (${assignedTeamSlotsCount} of 4 slots assigned)`
                 }
                 className={`rounded border px-2.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap ${
                   missingEngagementTeam
@@ -1422,9 +1514,17 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                     : 'border-[#BBF7D0] bg-[#F0FDF4] text-[#15803D]'
                 }`}
               >
-                {assignedTeamSlotsCount} / 4 Slots Assigned
+                {missingEngagementTeam
+                  ? `Incomplete Team (${assignedTeamSlotsCount} / 4)`
+                  : `Team Complete (${assignedTeamSlotsCount} / 4 Slots)`}
               </span>
             </div>
+
+            {!hasAnyReviewerAssigned && (
+              <div className="rounded border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2 text-[11px] font-medium text-[#B45309]">
+                Assign at least one reviewer: 1st Reviewer (Supervisor) or 2nd Reviewer (Manager).
+              </div>
+            )}
 
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4 text-xs">
               {(
@@ -1432,6 +1532,8 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                   {
                     key: 'EXECUTOR',
                     title: 'Executor *',
+                    helperLabel: '',
+                    isSlotMissing: !hasExecutorAssigned,
                     staffList: availableExecutorStaff,
                     selectedIds: assignedExecutorIds,
                     onToggle: toggleExecutorMember,
@@ -1441,7 +1543,9 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                   },
                   {
                     key: 'FIRST_REVIEWER',
-                    title: '1st Reviewer (Supervisor) *',
+                    title: '1st Reviewer (Supervisor)',
+                    helperLabel: '(Optional if 2nd Reviewer ticked)',
+                    isSlotMissing: !hasAnyReviewerAssigned,
                     staffList: availableFirstReviewerStaff,
                     selectedIds: assignedFirstReviewerIds,
                     onToggle: toggleFirstReviewerMember,
@@ -1450,7 +1554,9 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                   },
                   {
                     key: 'SECOND_REVIEWER',
-                    title: '2nd Reviewer (Manager) *',
+                    title: '2nd Reviewer (Manager)',
+                    helperLabel: '(Optional if 1st Reviewer ticked)',
+                    isSlotMissing: !hasAnyReviewerAssigned,
                     staffList: availableSecondReviewerStaff,
                     selectedIds: assignedSecondReviewerIds,
                     onToggle: toggleSecondReviewerMember,
@@ -1460,6 +1566,8 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                   {
                     key: 'FINAL_REVIEWER',
                     title: 'Final Reviewer (Partner) *',
+                    helperLabel: '',
+                    isSlotMissing: !hasFinalReviewerAssigned,
                     staffList: availableFinalReviewerStaff,
                     selectedIds: assignedFinalReviewerIds,
                     onToggle: toggleFinalReviewerMember,
@@ -1473,18 +1581,27 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                   <div
                     key={slot.key}
                     className={`flex flex-col rounded-md border bg-white p-3 space-y-2.5 ${
-                      count === 0 ? 'border-[#FDE68A]' : 'border-[#E2DDD5]'
+                      slot.isSlotMissing ? 'border-[#FDE68A]' : 'border-[#E2DDD5]'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2 border-b border-[#EFE8DD] pb-2">
-                      <span className="text-[11px] font-bold text-[#303841] leading-tight">
-                        {slot.title}
-                      </span>
+                    <div className="flex items-start justify-between gap-2 border-b border-[#EFE8DD] pb-2">
+                      <div className="min-w-0">
+                        <span className="block text-[11px] font-bold text-[#303841] leading-tight">
+                          {slot.title}
+                        </span>
+                        {slot.helperLabel && (
+                          <span className="mt-0.5 block text-[10px] font-normal text-[#303841]/55 leading-tight">
+                            {slot.helperLabel}
+                          </span>
+                        )}
+                      </div>
                       <span
                         className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap ${
                           count > 0
                             ? 'border-[#76ABAE]/40 bg-[#76ABAE]/12 text-[#303841]'
-                            : 'border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]'
+                            : slot.isSlotMissing
+                            ? 'border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]'
+                            : 'border-[#E2DDD5] bg-[#F8F6F2] text-[#303841]/60'
                         }`}
                       >
                         {count} selected
@@ -1531,130 +1648,132 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
           </div>
           )}
 
-          {/* Client Particulars for Letters & PDFs (Always Editable Across All Statuses & Departments) */}
-          <div className="rounded-md border border-[#E2DDD5] bg-[#F8F6F2] p-4 space-y-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2DDD5] pb-2.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <p className="text-xs font-bold text-[#303841]">
-                  Client Particulars (Letters &amp; Working Paper Header)
-                </p>
-                <span className="inline-flex items-center rounded border border-[#76ABAE]/45 bg-[#76ABAE]/12 px-2 py-0.5 text-[10px] font-semibold text-[#303841]">
-                  Always editable · Auto-synced
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                {clientDetailsSavedAt && (
-                  <span className="inline-flex items-center gap-1 rounded border border-[#BBF7D0] bg-[#F0FDF4] px-2 py-0.5 text-[10px] font-semibold text-[#15803D]">
-                    <CheckCircle2 className="h-3 w-3" />
-                    Saved {clientDetailsSavedAt}
-                  </span>
-                )}
-                <button
-                  type="button"
-                  onClick={handleSaveClientDetailsClick}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#303841] hover:border-[#76ABAE] hover:bg-[#F8FAFC] transition-colors"
-                >
-                  <Save className="h-3 w-3 text-[#76ABAE]" />
-                  Save Client Details
-                </button>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-12">
-              <div className="sm:col-span-5 space-y-3">
-                <div>
-                  <label className="block text-xs font-semibold text-[#303841]">
-                    Company Registration Number
-                  </label>
-                  <input
-                    type="text"
-                    value={engagement.client_info.registration_no || ''}
-                    onChange={(e) =>
-                      handleUpdateClientParticulars({
-                        registration_no: e.target.value,
-                      })
-                    }
-                    placeholder="e.g. 201501009311 (1134643-W)"
-                    className="mt-1 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 font-mono text-xs text-[#1E293B] placeholder:text-[#94A3B8] focus:border-[#76ABAE] focus:outline-none"
-                  />
-                  <p className="mt-1 text-[10px] text-[#64748B]">
-                    Inserted as &ldquo;Company No.:&rdquo; in Proposed Fee Letter &amp; PDF header.
+          {/* Client Particulars for Letters & PDFs (Audit Only — Always Editable Across All Statuses) */}
+          {isAudit && (
+            <div className="rounded-md border border-[#E2DDD5] bg-[#F8F6F2] p-4 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2DDD5] pb-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-xs font-bold text-[#303841]">
+                    Client Particulars (Letters &amp; Working Paper Header)
                   </p>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-[#303841]">
-                    Year Started Handling Audit
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    maxLength={4}
-                    value={engagement.client_info.audit_start_year || ''}
-                    onChange={(e) =>
-                      handleUpdateClientParticulars({
-                        audit_start_year: e.target.value.replace(/[^0-9]/g, '').slice(0, 4),
-                      })
-                    }
-                    placeholder="e.g. 2019"
-                    className="mt-1 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 font-mono text-xs tabular-nums text-[#1E293B] placeholder:text-[#94A3B8] focus:border-[#76ABAE] focus:outline-none"
-                  />
-                  <p className="mt-1 text-[10px] text-[#64748B]">
-                    Populates &ldquo;since year [Year]&rdquo; in letter paragraph 3 &amp; PDF header.
-                  </p>
-                </div>
-              </div>
-
-              <div className="sm:col-span-7">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="block text-xs font-semibold text-[#303841]">
-                    Company&apos;s Address
-                  </label>
-                  <span className="text-[10px] text-[#64748B]">
-                    Non-empty lines appear sequentially in the fee letter
+                  <span className="inline-flex items-center rounded border border-[#76ABAE]/45 bg-[#76ABAE]/12 px-2 py-0.5 text-[10px] font-semibold text-[#303841]">
+                    Always editable · Auto-synced
                   </span>
                 </div>
-                <div className="mt-1.5 space-y-2">
-                  {[
-                    {
-                      idx: 0 as const,
-                      label: 'Address Line 1',
-                      placeholder: 'Unit / Lot / Street address',
-                    },
-                    {
-                      idx: 1 as const,
-                      label: 'Address Line 2',
-                      placeholder: 'Taman / Industrial Park / Building',
-                    },
-                    {
-                      idx: 2 as const,
-                      label: 'Address Line 3',
-                      placeholder: 'Postcode & City, State',
-                    },
-                    {
-                      idx: 3 as const,
-                      label: 'Address Line 4',
-                      placeholder: '',
-                    },
-                  ].map((field) => (
-                    <div key={field.label} className="flex items-center gap-2.5">
-                      <label className="w-24 shrink-0 text-[11px] font-semibold text-[#303841]/80">
-                        {field.label}
-                      </label>
-                      <input
-                        type="text"
-                        aria-label={field.label}
-                        value={addressLines[field.idx]}
-                        onChange={(e) => handleAddressLineChange(field.idx, e.target.value)}
-                        placeholder={field.placeholder}
-                        className="w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs text-[#1E293B] placeholder:text-[#94A3B8] focus:border-[#76ABAE] focus:outline-none"
-                      />
-                    </div>
-                  ))}
+                <div className="flex items-center gap-2">
+                  {clientDetailsSavedAt && (
+                    <span className="inline-flex items-center gap-1 rounded border border-[#BBF7D0] bg-[#F0FDF4] px-2 py-0.5 text-[10px] font-semibold text-[#15803D]">
+                      <CheckCircle2 className="h-3 w-3" />
+                      Saved {clientDetailsSavedAt}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleSaveClientDetailsClick}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#303841] hover:border-[#76ABAE] hover:bg-[#F8FAFC] transition-colors"
+                  >
+                    <Save className="h-3 w-3 text-[#76ABAE]" />
+                    Save Client Details
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-12">
+                <div className="sm:col-span-5 space-y-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-[#303841]">
+                      Company Registration Number
+                    </label>
+                    <input
+                      type="text"
+                      value={engagement.client_info.registration_no || ''}
+                      onChange={(e) =>
+                        handleUpdateClientParticulars({
+                          registration_no: e.target.value,
+                        })
+                      }
+                      placeholder="e.g. 201501009311 (1134643-W)"
+                      className="mt-1 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 font-mono text-xs text-[#1E293B] placeholder:text-[#94A3B8] focus:border-[#76ABAE] focus:outline-none"
+                    />
+                    <p className="mt-1 text-[10px] text-[#64748B]">
+                      Inserted as &ldquo;Company No.:&rdquo; in Proposed Fee Letter &amp; PDF header.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-[#303841]">
+                      Year Started Handling Audit
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={4}
+                      value={engagement.client_info.audit_start_year || ''}
+                      onChange={(e) =>
+                        handleUpdateClientParticulars({
+                          audit_start_year: e.target.value.replace(/[^0-9]/g, '').slice(0, 4),
+                        })
+                      }
+                      placeholder="e.g. 2019"
+                      className="mt-1 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 font-mono text-xs tabular-nums text-[#1E293B] placeholder:text-[#94A3B8] focus:border-[#76ABAE] focus:outline-none"
+                    />
+                    <p className="mt-1 text-[10px] text-[#64748B]">
+                      Populates &ldquo;since year [Year]&rdquo; in letter paragraph 3 &amp; PDF header.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="sm:col-span-7">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-semibold text-[#303841]">
+                      Company&apos;s Address
+                    </label>
+                    <span className="text-[10px] text-[#64748B]">
+                      Non-empty lines appear sequentially in the fee letter
+                    </span>
+                  </div>
+                  <div className="mt-1.5 space-y-2">
+                    {[
+                      {
+                        idx: 0 as const,
+                        label: 'Address Line 1',
+                        placeholder: 'Unit / Lot / Street address',
+                      },
+                      {
+                        idx: 1 as const,
+                        label: 'Address Line 2',
+                        placeholder: 'Taman / Industrial Park / Building',
+                      },
+                      {
+                        idx: 2 as const,
+                        label: 'Address Line 3',
+                        placeholder: 'Postcode & City, State',
+                      },
+                      {
+                        idx: 3 as const,
+                        label: 'Address Line 4',
+                        placeholder: '',
+                      },
+                    ].map((field) => (
+                      <div key={field.label} className="flex items-center gap-2.5">
+                        <label className="w-24 shrink-0 text-[11px] font-semibold text-[#303841]/80">
+                          {field.label}
+                        </label>
+                        <input
+                          type="text"
+                          aria-label={field.label}
+                          value={addressLines[field.idx]}
+                          onChange={(e) => handleAddressLineChange(field.idx, e.target.value)}
+                          placeholder={field.placeholder}
+                          className="w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs text-[#1E293B] placeholder:text-[#94A3B8] focus:border-[#76ABAE] focus:outline-none"
+                        />
+                      </div>
+                    ))}
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
+          )}
         </div>
       </section>
 
@@ -1702,7 +1821,7 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
           )}
 
           {/* Part A — Financial Figures Side-by-Side Table + Client's Financial Statements Upload */}
-          <div className="space-y-2.5">
+          <div id="section-part-a" className="scroll-mt-6 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-bold uppercase tracking-wide text-[#303841]">
                 Part A — Comparative Financial Figures
@@ -2166,7 +2285,10 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
           </div>
 
           {/* Part B — Last Year Fees Side-by-Side Table + Last Year Invoices Upload */}
-          <div className="space-y-2.5 border-t border-[#EFE8DD] pt-5">
+          <div
+            id="section-parts-bcd"
+            className="scroll-mt-6 space-y-2.5 border-t border-[#EFE8DD] pt-5"
+          >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-bold uppercase tracking-wide text-[#303841]">
                 Part B — Last Year Fees
@@ -2198,6 +2320,7 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                               compilation_na: false,
                               mbrs_na: false,
                               mitrs_na: false,
+                              other_na: false,
                             },
                           })
                         )
@@ -2220,13 +2343,17 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                               ...engagement.prior_fees,
                               newly_incorporated: true,
                               py_audit_fee: 0,
+                              py_accountancy_fee: 0,
                               py_compilation_fee: 0,
                               py_mbrs_fee: 0,
                               py_tax_fee: 0,
                               py_mitrs_fee: 0,
+                              py_other_fee: 0,
+                              accountancy_na: false,
                               compilation_na: false,
                               mbrs_na: false,
                               mitrs_na: false,
+                              other_na: false,
                             },
                           })
                         )
@@ -2284,10 +2411,10 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                           </td>
                         </tr>
 
-                        {/* 2. Last Year Compilation Fee */}
+                        {/* 2. Last Year Accountancy Fee */}
                         <tr className="hover:bg-[#EFE8DD]/15">
                           <td className="px-3.5 py-2.5 align-middle font-bold text-[#303841]">
-                            Last Year Compilation Fee (RM)
+                            Last Year Accountancy Fee (RM)
                           </td>
                           <td className="px-3 py-2.5 align-middle text-center" />
                           <td className="px-3 py-2.5 align-middle">
@@ -2295,7 +2422,37 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                               type="number"
                               min={0}
                               disabled={readOnly}
-                              aria-label="Last Year Compilation Fee (RM)"
+                              aria-label="Last Year Accountancy Fee (RM)"
+                              value={engagement.prior_fees.py_accountancy_fee ?? 0}
+                              onChange={(e) =>
+                                onUpdateEngagement(
+                                  recalcWithBudget({
+                                    ...engagement,
+                                    prior_fees: {
+                                      ...engagement.prior_fees,
+                                      accountancy_na: false,
+                                      py_accountancy_fee: Math.max(0, Number(e.target.value) || 0),
+                                    },
+                                  })
+                                )
+                              }
+                              className="w-full rounded border border-[#303841]/25 bg-white px-2.5 py-1.5 text-right font-mono text-xs tabular-nums disabled:bg-[#EFE8DD]/40"
+                            />
+                          </td>
+                        </tr>
+
+                        {/* 3. Last Year Compilation Fee (Unaudit) */}
+                        <tr className="hover:bg-[#EFE8DD]/15">
+                          <td className="px-3.5 py-2.5 align-middle font-bold text-[#303841]">
+                            Last Year Compilation Fee (Unaudit) (RM)
+                          </td>
+                          <td className="px-3 py-2.5 align-middle text-center" />
+                          <td className="px-3 py-2.5 align-middle">
+                            <input
+                              type="number"
+                              min={0}
+                              disabled={readOnly}
+                              aria-label="Last Year Compilation Fee (Unaudit) (RM)"
                               value={engagement.prior_fees.py_compilation_fee ?? 0}
                               onChange={(e) =>
                                 onUpdateEngagement(
@@ -2467,6 +2624,38 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                             />
                           </td>
                         </tr>
+
+                        {/* 7. Last Year Others Fee (Shown only when Others is ticked) */}
+                        {isOtherFeeSelected && (
+                          <tr className="hover:bg-[#EFE8DD]/15">
+                            <td className="px-3.5 py-2.5 align-middle font-bold text-[#303841]">
+                              Last Year {otherFeeDisplayLabel} (RM)
+                            </td>
+                            <td className="px-3 py-2.5 align-middle text-center" />
+                            <td className="px-3 py-2.5 align-middle">
+                              <input
+                                type="number"
+                                min={0}
+                                disabled={readOnly}
+                                aria-label={`Last Year ${otherFeeDisplayLabel} (RM)`}
+                                value={engagement.prior_fees.py_other_fee ?? 0}
+                                onChange={(e) =>
+                                  onUpdateEngagement(
+                                    recalcWithBudget({
+                                      ...engagement,
+                                      prior_fees: {
+                                        ...engagement.prior_fees,
+                                        other_na: false,
+                                        py_other_fee: Math.max(0, Number(e.target.value) || 0),
+                                      },
+                                    })
+                                  )
+                                }
+                                className="w-full rounded border border-[#303841]/25 bg-white px-2.5 py-1.5 text-right font-mono text-xs tabular-nums disabled:bg-[#EFE8DD]/40"
+                              />
+                            </td>
+                          </tr>
+                        )}
                       </tbody>
                     </table>
                   </div>
@@ -2637,28 +2826,36 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                   label: string;
                   fixedField:
                     | 'fixed_audit_fee'
+                    | 'fixed_accountancy_fee'
                     | 'fixed_compilation_fee'
                     | 'fixed_mbrs_fee'
                     | 'fixed_tax_fee'
-                    | 'fixed_mitrs_fee';
+                    | 'fixed_mitrs_fee'
+                    | 'fixed_other_fee';
                   rangeFlagField:
                     | 'audit_is_range'
+                    | 'accountancy_is_range'
                     | 'compilation_is_range'
                     | 'mbrs_is_range'
                     | 'tax_is_range'
-                    | 'mitrs_is_range';
+                    | 'mitrs_is_range'
+                    | 'other_is_range';
                   minField:
                     | 'range_audit_min'
+                    | 'range_accountancy_min'
                     | 'range_compilation_min'
                     | 'range_mbrs_min'
                     | 'range_tax_min'
-                    | 'range_mitrs_min';
+                    | 'range_mitrs_min'
+                    | 'range_other_min';
                   maxField:
                     | 'range_audit_max'
+                    | 'range_accountancy_max'
                     | 'range_compilation_max'
                     | 'range_mbrs_max'
                     | 'range_tax_max'
-                    | 'range_mitrs_max';
+                    | 'range_mitrs_max'
+                    | 'range_other_max';
                   fixedValue: number;
                   minValue: number;
                   maxValue: number;
@@ -2675,8 +2872,19 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                     maxValue: q.range_audit_max,
                   },
                   {
+                    key: 'accountancy',
+                    label: 'Quoted Accountancy Fee (RM)',
+                    fixedField: 'fixed_accountancy_fee',
+                    rangeFlagField: 'accountancy_is_range',
+                    minField: 'range_accountancy_min',
+                    maxField: 'range_accountancy_max',
+                    fixedValue: q.fixed_accountancy_fee ?? 0,
+                    minValue: q.range_accountancy_min ?? 0,
+                    maxValue: q.range_accountancy_max ?? 0,
+                  },
+                  {
                     key: 'compilation',
-                    label: 'Quoted Compilation Fee (RM)',
+                    label: 'Quoted Compilation Fee (Unaudit) (RM)',
                     fixedField: 'fixed_compilation_fee',
                     rangeFlagField: 'compilation_is_range',
                     minField: 'range_compilation_min',
@@ -2718,13 +2926,29 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                     minValue: q.range_mitrs_min ?? 0,
                     maxValue: q.range_mitrs_max ?? 0,
                   },
+                  ...(isOtherFeeSelected
+                    ? [
+                        {
+                          key: 'other' as const,
+                          label: `Quoted ${otherFeeDisplayLabel} (RM)`,
+                          fixedField: 'fixed_other_fee' as const,
+                          rangeFlagField: 'other_is_range' as const,
+                          minField: 'range_other_min' as const,
+                          maxField: 'range_other_max' as const,
+                          fixedValue: q.fixed_other_fee ?? 0,
+                          minValue: q.range_other_min ?? 0,
+                          maxValue: q.range_other_max ?? 0,
+                        },
+                      ]
+                    : []),
                 ];
 
                 const updateQuotation = (patch: Partial<AuditEngagement['quotation']>) => {
                   const nextQuotation = { ...q, ...patch };
-                  const anyRange = (['audit', 'compilation', 'mbrs', 'tax', 'mitrs'] as const).some(
-                    (k) => isQuotationRowRange(nextQuotation, k)
-                  );
+                  const keysToCheck: QuotationFeeKey[] = isOtherFeeSelected
+                    ? ['audit', 'accountancy', 'compilation', 'mbrs', 'tax', 'mitrs', 'other']
+                    : ['audit', 'accountancy', 'compilation', 'mbrs', 'tax', 'mitrs'];
+                  const anyRange = keysToCheck.some((k) => isQuotationRowRange(nextQuotation, k));
                   onUpdateEngagement(
                     recalcWithBudget({
                       ...engagement,
@@ -2738,7 +2962,7 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
 
                 return (
                   <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 items-stretch border-t border-[#EFE8DD] pt-4">
-                    {/* Left Side: 3-Column 5-Row Standardized Quoted Fee Table */}
+                    {/* Left Side: 3-Column 6-Row Standardized Quoted Fee Table */}
                     <div className="lg:col-span-7 overflow-x-auto rounded-md border border-[#303841]/20 bg-white">
                       <table className="w-full text-xs">
                         <thead>
@@ -2931,8 +3155,8 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
             </div>
           </div>
 
-          {/* Part D — TU Confirmed Current Year Fee (Audit Department Only) */}
-          {isAudit && (() => {
+          {/* Part D — TU Confirmed Current Year Fee (All Departments) */}
+          {(() => {
             const tuAccountsDoneByDept = isAccountsDoneByTu(engagement.tu_confirmed_fees);
             const tuFees = {
               accounts_done_by_tu: tuAccountsDoneByDept,
@@ -2940,6 +3164,10 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
               audit_fee: engagement.tu_confirmed_fees?.audit_fee_na
                 ? 0
                 : engagement.tu_confirmed_fees?.audit_fee ?? 0,
+              accountancy_fee_na: false,
+              accountancy_fee: engagement.tu_confirmed_fees?.accountancy_fee_na
+                ? 0
+                : engagement.tu_confirmed_fees?.accountancy_fee ?? 0,
               compilation_fee_na: false,
               compilation_fee: engagement.tu_confirmed_fees?.compilation_fee_na
                 ? 0
@@ -2950,6 +3178,7 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                 ? 0
                 : engagement.tu_confirmed_fees?.tax_fee ?? 0,
               mitrs_fee: engagement.tu_confirmed_fees?.mitrs_fee ?? 0,
+              other_fee: engagement.tu_confirmed_fees?.other_fee ?? 0,
             };
             const updateTuFees = (patch: Partial<typeof tuFees>) => {
               onUpdateEngagement({
@@ -2958,6 +3187,7 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                   ...tuFees,
                   ...patch,
                   audit_fee_na: false,
+                  accountancy_fee_na: false,
                   compilation_fee_na: false,
                   tax_fee_na: false,
                 },
@@ -2967,7 +3197,14 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
               TU_CONFIRMATION_DOC_CATEGORIES.includes(d.category)
             );
             const tuRows: Array<{
-              key: 'audit_fee' | 'compilation_fee' | 'mbrs_fee' | 'tax_fee' | 'mitrs_fee';
+              key:
+                | 'audit_fee'
+                | 'accountancy_fee'
+                | 'compilation_fee'
+                | 'mbrs_fee'
+                | 'tax_fee'
+                | 'mitrs_fee'
+                | 'other_fee';
               label: string;
               value: number;
             }> = [
@@ -2977,8 +3214,13 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                 value: tuFees.audit_fee,
               },
               {
+                key: 'accountancy_fee',
+                label: 'TU Confirmed Current Year Accountancy Fee (RM)',
+                value: tuFees.accountancy_fee,
+              },
+              {
                 key: 'compilation_fee',
-                label: 'TU Confirmed Current Year Compilation Fee (RM)',
+                label: 'TU Confirmed Current Year Compilation Fee (Unaudit) (RM)',
                 value: tuFees.compilation_fee,
               },
               {
@@ -2996,6 +3238,15 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                 label: 'TU Confirmed Current Year MITRS Submission Fee (RM)',
                 value: tuFees.mitrs_fee,
               },
+              ...(isOtherFeeSelected
+                ? [
+                    {
+                      key: 'other_fee' as const,
+                      label: `TU Confirmed Current Year ${otherFeeDisplayLabel} (RM)`,
+                      value: tuFees.other_fee,
+                    },
+                  ]
+                : []),
             ];
             return (
               <div className="space-y-2.5 border-t border-[#EFE8DD] pt-5">
@@ -3719,8 +3970,12 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
                 ? 'Cannot submit yet: Numeric File Number is required for Audit submissions (e.g. 1088 or 673). You may still click Save Draft to keep partial progress.'
                 : missingFeeCategory
                 ? 'Cannot submit yet: Please tick at least one option under "Fee Type to be Confirmed *" in Job Commencement Profile. You may still click Save Draft to keep partial progress.'
+                : missingOtherFeeName
+                ? 'Cannot save or submit yet: Please specify the fee name for "Others" under "Fee Type to be Confirmed *" in Job Commencement Profile.'
                 : missingEngagementTeam
-                ? `Cannot submit yet: Please assign all 4 mandatory Engagement Team slots (${missingTeamSlots.join(', ')}) in Job Commencement Profile. You may still Save Draft.`
+                ? !hasAnyReviewerAssigned && hasExecutorAssigned && hasFinalReviewerAssigned
+                  ? 'Cannot submit yet: Assign at least one reviewer: 1st Reviewer (Supervisor) or 2nd Reviewer (Manager). You may still Save Draft.'
+                  : `Cannot submit yet: Please assign required Engagement Team slots (${missingTeamSlots.join(', ')}) in Job Commencement Profile. You may still Save Draft.`
                 : isOverCap
                 ? `Cannot submit yet: Planned hours (${engagement.time_budget.total_planned_hours.toFixed(
                     1
@@ -4123,7 +4378,7 @@ export const EngagementWorkspace: React.FC<EngagementWorkspaceProps> = ({
         />
       )}
 
-      {showLetterModal && (
+      {isAudit && showLetterModal && (
         <FeeIncreaseLetterModal
           engagement={engagement}
           onClose={() => setShowLetterModal(false)}

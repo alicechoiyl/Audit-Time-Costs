@@ -133,11 +133,32 @@ export function computeApproverAmendments(
     formatTextValue(before.client_info.industry),
     formatTextValue(after.client_info.industry)
   );
+  const beforeHasOther = getSelectedTargetFeeCategories(before).includes('OTHER_FEE');
+  const afterHasOther = getSelectedTargetFeeCategories(after).includes('OTHER_FEE');
+  const includeOtherDiff = beforeHasOther || afterHasOther;
+  const otherDescForDiff =
+    after.client_info.other_fee_description?.trim() ||
+    before.client_info.other_fee_description?.trim() ||
+    '';
+
   pushDiff(
     'Fee Type to be Confirmed',
-    getTargetFeeCategoriesLabel(getSelectedTargetFeeCategories(before)),
-    getTargetFeeCategoriesLabel(getSelectedTargetFeeCategories(after))
+    getTargetFeeCategoriesLabel(
+      getSelectedTargetFeeCategories(before),
+      before.client_info.other_fee_description
+    ),
+    getTargetFeeCategoriesLabel(
+      getSelectedTargetFeeCategories(after),
+      after.client_info.other_fee_description
+    )
   );
+  if (includeOtherDiff) {
+    pushDiff(
+      'Specify Other Fee Name',
+      formatTextValue(before.client_info.other_fee_description),
+      formatTextValue(after.client_info.other_fee_description)
+    );
+  }
 
   // Note: Letter-preparation client particulars (Company Registration Number,
   // Year Started Handling Audit, and Address Lines 1–4) are intentionally excluded
@@ -187,8 +208,14 @@ export function computeApproverAmendments(
       formatBoolValue(before.prior_fees.tax_agent_external),
       formatBoolValue(after.prior_fees.tax_agent_external)
     );
-    const beforePriorRows = getPriorFeesRowBreakdown(before.prior_fees);
-    const afterPriorRows = getPriorFeesRowBreakdown(after.prior_fees);
+    const beforePriorRows = getPriorFeesRowBreakdown(before.prior_fees, {
+      includeOther: includeOtherDiff,
+      otherFeeDescription: otherDescForDiff,
+    });
+    const afterPriorRows = getPriorFeesRowBreakdown(after.prior_fees, {
+      includeOther: includeOtherDiff,
+      otherFeeDescription: otherDescForDiff,
+    });
     beforePriorRows.forEach((bRow, idx) => {
       const aRow = afterPriorRows[idx];
       if (!aRow) return;
@@ -203,8 +230,14 @@ export function computeApproverAmendments(
     formatBoolValue(after.quotation.quotation_issued)
   );
   if (before.quotation.quotation_issued || after.quotation.quotation_issued) {
-    const beforeRows = getQuotationRowBreakdown(before.quotation);
-    const afterRows = getQuotationRowBreakdown(after.quotation);
+    const beforeRows = getQuotationRowBreakdown(before.quotation, {
+      includeOther: includeOtherDiff,
+      otherFeeDescription: otherDescForDiff,
+    });
+    const afterRows = getQuotationRowBreakdown(after.quotation, {
+      includeOther: includeOtherDiff,
+      otherFeeDescription: otherDescForDiff,
+    });
     beforeRows.forEach((bRow, idx) => {
       const aRow = afterRows[idx];
       if (!aRow) return;
@@ -214,24 +247,28 @@ export function computeApproverAmendments(
     });
   }
 
-  // Part D — TU Confirmed Current Year Fee (Audit Only)
-  if (before.department === 'AUDIT' || after.department === 'AUDIT') {
-    const beforeTuDone = isAccountsDoneByTu(before.tu_confirmed_fees);
-    const afterTuDone = isAccountsDoneByTu(after.tu_confirmed_fees);
-    pushDiff(
-      'Accounts done by TU dept?',
-      formatBoolValue(beforeTuDone),
-      formatBoolValue(afterTuDone)
-    );
-    if (beforeTuDone || afterTuDone) {
-      const beforeTuRows = getTuConfirmedFeesRowBreakdown(before.tu_confirmed_fees);
-      const afterTuRows = getTuConfirmedFeesRowBreakdown(after.tu_confirmed_fees);
-      beforeTuRows.forEach((bRow, idx) => {
-        const aRow = afterTuRows[idx];
-        if (!aRow) return;
-        pushDiff(bRow.label, bRow.displayText, aRow.displayText);
-      });
-    }
+  // Part D — TU Confirmed Current Year Fee (All Departments)
+  const beforeTuDone = isAccountsDoneByTu(before.tu_confirmed_fees);
+  const afterTuDone = isAccountsDoneByTu(after.tu_confirmed_fees);
+  pushDiff(
+    'Accounts done by TU dept?',
+    formatBoolValue(beforeTuDone),
+    formatBoolValue(afterTuDone)
+  );
+  if (beforeTuDone || afterTuDone) {
+    const beforeTuRows = getTuConfirmedFeesRowBreakdown(before.tu_confirmed_fees, {
+      includeOther: includeOtherDiff,
+      otherFeeDescription: otherDescForDiff,
+    });
+    const afterTuRows = getTuConfirmedFeesRowBreakdown(after.tu_confirmed_fees, {
+      includeOther: includeOtherDiff,
+      otherFeeDescription: otherDescForDiff,
+    });
+    beforeTuRows.forEach((bRow, idx) => {
+      const aRow = afterTuRows[idx];
+      if (!aRow) return;
+      pushDiff(bRow.label, bRow.displayText, aRow.displayText);
+    });
   }
 
   // Supporting Documents (added / removed)

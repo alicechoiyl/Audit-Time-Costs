@@ -1,15 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import {
-  Briefcase,
-  Calculator,
-  Clock,
-  Lock,
-  Mail,
-  Menu,
-  ShieldCheck,
-  Users,
-  X,
-} from 'lucide-react';
+import { Lock, Mail, Menu } from 'lucide-react';
 import type {
   ApproverAmendmentEntry,
   AuditEngagement,
@@ -26,6 +16,7 @@ import type {
 import {
   createAccountsFinanceSections,
   createEmpty26Sections,
+  DEFAULT_SEED_PASSWORD,
   getDefaultFirstReviewer,
   getDefaultManager,
   getDefaultPartner,
@@ -49,6 +40,7 @@ import {
   getDepartmentLabel,
   getEngagementJobReference,
   getExecutorRateForTier,
+  getSelectedTargetFeeCategories,
   resolveEngagementLastActivity,
   sanitizeAuditFileNumber,
 } from './utils/rpg7';
@@ -61,11 +53,12 @@ import {
   canAccessDangerZone,
   canManageDeletedBackups,
   evaluateEngagementAccess,
-  getIdentityRoleSummary,
+  getAllowedDepartmentsForCreation,
   getPrimaryRoleLabel,
   hasAnyRole,
   hasEngagementRole,
   hasSystemRole,
+  isDepartmentAllowedForUser,
 } from './utils/permissions';
 import {
   createChainedAuditLog,
@@ -73,7 +66,7 @@ import {
   normalizeLegacyAuditLogs,
   type CreateAuditLogInput,
 } from './utils/auditLogChain';
-import { generateSalt, hashPassword } from './utils/authCrypto';
+import { generateSalt, hashPassword, verifyPassword } from './utils/authCrypto';
 import { EngagementList } from './components/EngagementList';
 import { EngagementWorkspace } from './components/EngagementWorkspace';
 import { TimeCostsLedgerView } from './components/TimeCostsLedgerView';
@@ -83,6 +76,8 @@ import { Rpg7ReferenceView } from './components/Rpg7ReferenceView';
 import { AuthLandingView } from './components/AuthLandingView';
 import { IndependenceDeclarationModal } from './components/IndependenceDeclarationModal';
 import { ScrollToTopButton } from './components/ScrollToTopButton';
+import { LeftNavigationSidebar, type NavView } from './components/LeftNavigationSidebar';
+import { MyProfileModal } from './components/MyProfileModal';
 import {
   migrateLegacyEngagementsToIndexedDB,
   stripDocumentBinariesForLocalStorage,
@@ -91,31 +86,20 @@ import {
 const STORAGE_ENGAGEMENTS_KEY = 'meridian_timecost_engagements_v6';
 const STORAGE_TIME_ENTRIES_KEY = 'meridian_timecost_entries_v6';
 const STORAGE_NOTIFICATIONS_KEY = 'meridian_timecost_notifications_v6';
-const STORAGE_SESSION_KEY = 'meridian_timecost_session_v6';
+const STORAGE_LEGACY_SESSION_KEY = 'meridian_timecost_session_v6';
 const STORAGE_AUDIT_LOGS_KEY = 'meridian_timecost_audit_logs_v6';
 const STORAGE_DELETED_BACKUPS_KEY = 'meridian_timecost_deleted_backups_v6';
+const STORAGE_SIDEBAR_COLLAPSED_KEY = 'meridian_sidebar_collapsed_v1';
 
-type NavView = 'engagements' | 'time_ledger' | 'rpg7' | 'roster';
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function App() {
   const [roster, setRoster] = useState<StaffMember[]>(() => getStoredDepartmentRoster());
 
-  const [currentUser, setCurrentUser] = useState<StaffMember>(() => {
-    const initialRoster = getStoredDepartmentRoster();
-    try {
-      const savedSession = localStorage.getItem(STORAGE_SESSION_KEY);
-      if (savedSession) {
-        const parsed = JSON.parse(savedSession);
-        const match = initialRoster.find((s) => s.id === parsed?.id);
-        if (match) return match;
-      }
-    } catch {
-      // Ignore
-    }
-    return initialRoster[0]; // Default to Lim Wei Jie (Executor L1) for instant workspace + Demo Switcher access
-  });
-
-  const [showAuthPortal, setShowAuthPortal] = useState(false);
+  // Enforce explicit Work Email + Password login on app open and keep active session in memory
+  const [currentUser, setCurrentUser] = useState<StaffMember | null>(null);
+  const [lastLoginEmail, setLastLoginEmail] = useState<string>('');
+  const [signedOutNotice, setSignedOutNotice] = useState<string>('');
 
   const [engagements, setEngagements] = useState<AuditEngagement[]>(() => {
     try {
@@ -243,6 +227,14 @@ export function App() {
     }
   });
   const [isOutboxOpen, setIsOutboxOpen] = useState(false);
+  const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(STORAGE_SIDEBAR_COLLAPSED_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState('');
   const [independenceModal, setIndependenceModal] = useState<{
@@ -272,13 +264,50 @@ export function App() {
     };
   }, []);
 
+  // Remove any legacy persisted session object from localStorage and bootstrap salted seed password hashes
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(currentUser));
+      localStorage.removeItem(STORAGE_LEGACY_SESSION_KEY);
     } catch {
       // Ignore
     }
-  }, [currentUser]);
+
+    let cancelled = false;
+    const missingHash = roster.some((s) => !s.password_hash || !s.password_salt);
+    if (!missingHash) return;
+
+    (async () => {
+      const updatedRoster = await Promise.all(
+        roster.map(async (member) => {
+          if (member.password_hash && member.password_salt) return member;
+          const salt = generateSalt();
+          const hash = await hashPassword(DEFAULT_SEED_PASSWORD, salt);
+          return {
+            ...member,
+            password_salt: salt,
+            password_hash: hash,
+          };
+        })
+      );
+      if (cancelled) return;
+      setRoster(updatedRoster);
+      saveDepartmentRoster(updatedRoster);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // Run once on initial boot to hash uninitialized seed staff accounts
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_SIDEBAR_COLLAPSED_KEY, String(sidebarCollapsed));
+    } catch {
+      // Ignore
+    }
+  }, [sidebarCollapsed]);
 
   // Sync ?engagement= query parameter with selectedEngagementId and listen for back/forward URL navigation
   useEffect(() => {
@@ -310,7 +339,7 @@ export function App() {
 
   // Automatically leave Staff & Admin view if active user loses or does not hold System Admin role
   useEffect(() => {
-    if (activeNav === 'roster' && !hasSystemRole(currentUser, 'SYSTEM_ADMIN')) {
+    if (currentUser && activeNav === 'roster' && !hasSystemRole(currentUser, 'SYSTEM_ADMIN')) {
       setActiveNav('engagements');
     }
   }, [activeNav, currentUser]);
@@ -404,6 +433,13 @@ export function App() {
     setEngagements((prev) =>
       prev.map((e) => {
         if (e.engagement_id !== updated.engagement_id) return e;
+        if (
+          updated.status === 'DRAFT' &&
+          updated.department !== e.department &&
+          !isDepartmentAllowedForUser(currentUser, updated.department)
+        ) {
+          return e;
+        }
         const isEditablePrepStatus =
           updated.status === 'DRAFT' ||
           updated.status === 'RETURNED_BY_LEVEL_1' ||
@@ -424,20 +460,58 @@ export function App() {
     );
   };
 
-  if (showAuthPortal) {
+  const selectedEngagement = selectedEngagementId
+    ? engagements.find((e) => e.engagement_id === selectedEngagementId) ?? null
+    : null;
+  const selectedAllowed =
+    currentUser &&
+    selectedEngagement &&
+    evaluateEngagementAccess(currentUser, selectedEngagement).canView
+      ? selectedEngagement
+      : null;
+
+  useEffect(() => {
+    if (!selectedAllowed) return;
+    if (
+      selectedAllowed.status !== 'PENDING_LEVEL_1' &&
+      selectedAllowed.status !== 'PENDING_LEVEL_2'
+    ) {
+      return;
+    }
+    const key = `${selectedAllowed.engagement_id}:${selectedAllowed.status}`;
+    setApproverBaselines((prev) => {
+      if (prev[key]) return prev;
+      return {
+        ...prev,
+        [key]: structuredClone(selectedAllowed),
+      };
+    });
+  }, [selectedAllowed]);
+
+  if (!currentUser) {
     return (
       <AuthLandingView
         roster={roster}
+        initialEmail={lastLoginEmail}
+        signedOutNotice={signedOutNotice}
         onLoginSuccess={(staff) => {
           setCurrentUser(staff);
-          setShowAuthPortal(false);
-          showToast(`Signed in via 2FA as ${staff.name} (${getPrimaryRoleLabel(staff)}).`);
+          setLastLoginEmail(staff.email);
+          setSignedOutNotice('');
+          const landingView: NavView = staff.default_landing_view || 'engagements';
+          setActiveNav(landingView);
+          if (selectedEngagementId) {
+            const targetEng = engagements.find((e) => e.engagement_id === selectedEngagementId);
+            if (!targetEng || !evaluateEngagementAccess(staff, targetEng).canView) {
+              setSelectedEngagementId(null);
+            }
+          }
+          showToast(`Signed in as ${staff.name} (${getPrimaryRoleLabel(staff)}).`);
         }}
         onUpdateRosterMember={(updated) => {
           const next = roster.map((s) => (s.id === updated.id ? updated : s));
           setRoster(next);
           saveDepartmentRoster(next);
-          if (currentUser.id === updated.id) setCurrentUser(updated);
         }}
         onRegisterMember={(created) => {
           const next = [created, ...roster];
@@ -472,7 +546,6 @@ export function App() {
             summary,
           });
         }}
-        onCancelToDemo={() => setShowAuthPortal(false)}
       />
     );
   }
@@ -481,29 +554,187 @@ export function App() {
     (n) => n.recipient_ids.includes(currentUser.id) && !n.read_by.includes(currentUser.id)
   ).length;
 
-  const handleDemoUserSwitch = (staffId: string) => {
-    const target = roster.find((s) => s.id === staffId);
-    if (!target) return;
-    setCurrentUser(target);
-    if (activeNav === 'roster' && !hasSystemRole(target, 'SYSTEM_ADMIN')) {
-      setActiveNav('engagements');
-    }
-    if (selectedEngagementId) {
-      const currentEng = engagements.find((e) => e.engagement_id === selectedEngagementId);
-      if (!currentEng || !evaluateEngagementAccess(target, currentEng).canView) {
-        setSelectedEngagementId(null);
-      }
-    }
-    if (target.is_locked) {
-      showToast(
-        `${target.name} is currently LOCKED (5/5 failed attempts). Switch to System Admin to unlock ID.`
-      );
-    } else {
-      showToast(`Switched preview identity to ${target.name} (${getIdentityRoleSummary(target)}).`);
+  const handleSignOut = () => {
+    const previousEmail = currentUser.email;
+    setLastLoginEmail(previousEmail);
+    setSignedOutNotice(`Signed out from ${previousEmail}. Sign in with your Work Email & Password.`);
+    setSelectedEngagementId(null);
+    setIsProfileModalOpen(false);
+    setIsOutboxOpen(false);
+    setMobileMenuOpen(false);
+    setCurrentUser(null);
+    try {
+      localStorage.removeItem(STORAGE_LEGACY_SESSION_KEY);
+    } catch {
+      // Ignore
     }
   };
 
-  const handleCreateNewEngagement = (dept: Department) => {
+  const handleUpdateMyProfile = (updates: {
+    name: string;
+    email: string;
+    default_landing_view: 'engagements' | 'time_ledger';
+  }): { ok: boolean; error?: string } => {
+    const trimmedName = updates.name.trim();
+    const normalizedEmail = updates.email.trim().toLowerCase();
+
+    if (trimmedName.length < 2) {
+      return { ok: false, error: 'Display Name must be at least 2 characters.' };
+    }
+    if (!normalizedEmail || !EMAIL_PATTERN.test(normalizedEmail)) {
+      return { ok: false, error: 'Please enter a valid Work Email address.' };
+    }
+    const duplicate = roster.find(
+      (s) => s.id !== currentUser.id && s.email.trim().toLowerCase() === normalizedEmail
+    );
+    if (duplicate) {
+      return {
+        ok: false,
+        error: `Work Email "${normalizedEmail}" is already assigned to ${duplicate.name}.`,
+      };
+    }
+
+    const emailChanged = normalizedEmail !== currentUser.email.trim().toLowerCase();
+    const updatedUser: StaffMember = {
+      ...currentUser,
+      name: trimmedName,
+      email: normalizedEmail,
+      default_landing_view: updates.default_landing_view,
+    };
+    const nextRoster = roster.map((s) => (s.id === currentUser.id ? updatedUser : s));
+    setRoster(nextRoster);
+    saveDepartmentRoster(nextRoster);
+    setCurrentUser(updatedUser);
+    setLastLoginEmail(normalizedEmail);
+
+    appendAuditLog({
+      actorId: updatedUser.id,
+      actorName: updatedUser.name,
+      actorRole: updatedUser.roles.join(', '),
+      action: 'USER_ROLE_RATE_UPDATED',
+      entityType: 'ROSTER',
+      entityId: updatedUser.id,
+      clientName: 'User Profile',
+      summary: `${updatedUser.name} updated personal profile preferences${
+        emailChanged ? ` (Work Email changed to ${normalizedEmail})` : ''
+      } (Landing View: ${
+        updates.default_landing_view === 'time_ledger' ? 'Time Cost Ledger' : 'Engagements'
+      })`,
+    });
+    showToast(
+      emailChanged
+        ? `Profile saved and Work Email updated to ${normalizedEmail}.`
+        : 'Personal profile preferences updated.'
+    );
+    return { ok: true };
+  };
+
+  const handleChangeMyPassword = async (
+    currentPassword: string,
+    newPassword: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (currentUser.password_hash && currentUser.password_salt) {
+      const validCurrent = await verifyPassword(
+        currentPassword,
+        currentUser.password_salt,
+        currentUser.password_hash
+      );
+      if (!validCurrent) {
+        return { ok: false, error: 'Current password is incorrect.' };
+      }
+    }
+
+    const latestPrevHash =
+      auditLogs.length > 0 ? auditLogs[auditLogs.length - 1].hash : GENESIS_AUDIT_HASH;
+    let serverLog: AuditLogEntry | null = null;
+
+    if (hasSystemRole(currentUser, 'LEVEL_2_APPROVER')) {
+      try {
+        const res = await fetch('/api/auth/partner-password/update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            currentUser: {
+              id: currentUser.id,
+              name: currentUser.name,
+              role: currentUser.roles[0],
+              roles: currentUser.roles,
+            },
+            currentPassword,
+            newPassword,
+            partnerAuthProof:
+              currentUser.password_salt && currentUser.password_hash
+                ? { salt: currentUser.password_salt, hash: currentUser.password_hash }
+                : undefined,
+            prevHash: latestPrevHash,
+          }),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          return { ok: false, error: data?.error || 'Unable to update Partner password.' };
+        }
+        serverLog = data?.auditLog ?? null;
+        setServerClaimedPartnerIds((prev) =>
+          prev.includes(currentUser.id) ? prev : [...prev, currentUser.id]
+        );
+      } catch {
+        // Offline local fallback continues below
+      }
+    }
+
+    const salt = generateSalt();
+    const hash = await hashPassword(newPassword, salt);
+    const updatedUser: StaffMember = {
+      ...currentUser,
+      password_salt: salt,
+      password_hash: hash,
+      must_change_password: false,
+      failed_login_attempts: 0,
+    };
+    const nextRoster = roster.map((s) => (s.id === currentUser.id ? updatedUser : s));
+    setRoster(nextRoster);
+    saveDepartmentRoster(nextRoster);
+    setCurrentUser(updatedUser);
+
+    setAuditLogs((prev) => {
+      const currentPrev = prev.length > 0 ? prev[prev.length - 1].hash : GENESIS_AUDIT_HASH;
+      if (serverLog && serverLog.hash && serverLog.prevHash === currentPrev) {
+        return [...prev, serverLog];
+      }
+      return [
+        ...prev,
+        createChainedAuditLog(
+          {
+            actorId: updatedUser.id,
+            actorName: updatedUser.name,
+            actorRole: updatedUser.roles.join(', '),
+            action: 'USER_PASSWORD_RESET',
+            entityType: 'SYSTEM',
+            entityId: updatedUser.id,
+            clientName: 'Security Governance',
+            summary: `${updatedUser.name} updated their personal login password / approval PIN via My Profile`,
+          },
+          currentPrev
+        ),
+      ];
+    });
+    showToast('Password / approval PIN updated successfully.');
+    return { ok: true };
+  };
+
+  const handleCreateNewEngagement = (requestedDept?: Department) => {
+    const allowedDepts = getAllowedDepartmentsForCreation(currentUser);
+    if (allowedDepts.length === 0) {
+      showToast('No department assigned — contact System Admin.');
+      return;
+    }
+    if (requestedDept && !allowedDepts.includes(requestedDept)) {
+      showToast(
+        `Cannot create engagement: you are not assigned to the ${getDepartmentLabel(requestedDept)} department.`
+      );
+      return;
+    }
+    const dept: Department = requestedDept ?? allowedDepts[0];
     const prefix = dept === 'AUDIT' ? 'ENG' : dept === 'ACCOUNTS' ? 'ACC' : 'FIN';
     const maxExistingNum = engagements.reduce((max, item) => {
       const audMatch = item.engagement_id.match(/^AUD-(\d+)-\d{4}$/i);
@@ -595,12 +826,16 @@ export function App() {
         tax_handled_by_firm: false,
         tax_agent_external: false,
         py_tax_fee: 0,
+        accountancy_na: false,
+        py_accountancy_fee: 0,
         compilation_na: false,
         py_compilation_fee: 0,
         mbrs_na: false,
         py_mbrs_fee: 0,
         mitrs_na: false,
         py_mitrs_fee: 0,
+        other_na: false,
+        py_other_fee: 0,
       },
       quotation: {
         quotation_issued: false,
@@ -608,24 +843,32 @@ export function App() {
         tax_included: false,
         fixed_audit_fee: 0,
         fixed_tax_fee: 0,
+        fixed_accountancy_fee: 0,
         fixed_compilation_fee: 0,
         fixed_mbrs_fee: 0,
         fixed_mitrs_fee: 0,
+        fixed_other_fee: 0,
         audit_is_range: false,
+        accountancy_is_range: false,
         compilation_is_range: false,
         mbrs_is_range: false,
         tax_is_range: false,
         mitrs_is_range: false,
+        other_is_range: false,
         range_audit_min: 0,
         range_audit_max: 0,
         range_tax_min: 0,
         range_tax_max: 0,
+        range_accountancy_min: 0,
+        range_accountancy_max: 0,
         range_compilation_min: 0,
         range_compilation_max: 0,
         range_mbrs_min: 0,
         range_mbrs_max: 0,
         range_mitrs_min: 0,
         range_mitrs_max: 0,
+        range_other_min: 0,
+        range_other_max: 0,
       },
       schedule: {
         commencement_date: '',
@@ -712,6 +955,22 @@ export function App() {
   };
 
   const handleSaveDraft = (eng: AuditEngagement) => {
+    if (
+      eng.status === 'DRAFT' &&
+      !isDepartmentAllowedForUser(currentUser, eng.department)
+    ) {
+      showToast(
+        `Cannot save draft: you are not assigned to the ${getDepartmentLabel(eng.department)} department.`
+      );
+      return;
+    }
+    if (
+      getSelectedTargetFeeCategories(eng).includes('OTHER_FEE') &&
+      !eng.client_info.other_fee_description?.trim()
+    ) {
+      showToast('Please specify the fee name for "Others" before saving.');
+      return;
+    }
     const now = new Date().toISOString();
     const saved: AuditEngagement = {
       ...eng,
@@ -737,7 +996,51 @@ export function App() {
 
   // Exact Department-Routed Submit + Return Resubmission Logic
   const handleSubmitEngagement = (eng: AuditEngagement) => {
+    if (
+      (eng.status === 'DRAFT' ||
+        eng.status === 'RETURNED_BY_LEVEL_1' ||
+        eng.status === 'RETURNED_BY_LEVEL_2') &&
+      !isDepartmentAllowedForUser(currentUser, eng.department)
+    ) {
+      showToast(
+        `Cannot submit engagement: you are not assigned to the ${getDepartmentLabel(eng.department)} department.`
+      );
+      return;
+    }
+    if (
+      getSelectedTargetFeeCategories(eng).includes('OTHER_FEE') &&
+      !eng.client_info.other_fee_description?.trim()
+    ) {
+      showToast('Please specify the fee name for "Others" before submitting.');
+      return;
+    }
     const isAudit = eng.department === 'AUDIT';
+    if (isAudit) {
+      const hasExecutor = (eng.team_assignment.pic_ids || []).length > 0;
+      const hasAnyReviewer =
+        (eng.team_assignment.first_reviewer_ids || []).length > 0 ||
+        (eng.team_assignment.second_reviewer_ids || []).length > 0;
+      const hasFinalReviewer =
+        (eng.team_assignment.final_reviewer_ids !== undefined
+          ? eng.team_assignment.final_reviewer_ids
+          : eng.team_assignment.partner_id
+          ? [eng.team_assignment.partner_id]
+          : []
+        ).length > 0;
+
+      if (!hasExecutor || !hasFinalReviewer || !hasAnyReviewer) {
+        if (hasExecutor && hasFinalReviewer && !hasAnyReviewer) {
+          showToast(
+            'Assign at least one reviewer: 1st Reviewer (Supervisor) or 2nd Reviewer (Manager).'
+          );
+        } else {
+          showToast(
+            'Please assign Executor, Final Reviewer (Partner), and at least one Reviewer (Supervisor and/or Manager) before submitting.'
+          );
+        }
+        return;
+      }
+    }
     const rate = getExecutorRateForTier(currentUser.executor_tier);
 
     // Direct Partner Level 2 routing if Accounts/Finance OR if returning from Level 2!
@@ -1153,10 +1456,14 @@ export function App() {
     const legacyPrimaryFee =
       payload.cyAuditStatus === 'CONFIRMED' && payload.cyAuditFee !== null
         ? payload.cyAuditFee
+        : payload.cyAccountancyStatus === 'CONFIRMED' && payload.cyAccountancyFee !== null
+        ? payload.cyAccountancyFee
         : payload.cyCompilationStatus === 'CONFIRMED' && payload.cyCompilationFee !== null
         ? payload.cyCompilationFee
         : payload.cyAuditFee !== null
         ? payload.cyAuditFee
+        : payload.cyAccountancyFee !== null
+        ? payload.cyAccountancyFee
         : payload.cyCompilationFee !== null
         ? payload.cyCompilationFee
         : null;
@@ -1182,6 +1489,14 @@ export function App() {
         decided_cy_audit_range_max:
           payload.cyAuditStatus === 'RANGE' ? payload.cyAuditRangeMax ?? null : null,
         decided_cy_audit_source: payload.cyAuditSource,
+        decided_cy_accountancy_fee:
+          payload.cyAccountancyStatus === 'CONFIRMED' ? payload.cyAccountancyFee : null,
+        decided_cy_accountancy_status: payload.cyAccountancyStatus,
+        decided_cy_accountancy_range_min:
+          payload.cyAccountancyStatus === 'RANGE' ? payload.cyAccountancyRangeMin ?? null : null,
+        decided_cy_accountancy_range_max:
+          payload.cyAccountancyStatus === 'RANGE' ? payload.cyAccountancyRangeMax ?? null : null,
+        decided_cy_accountancy_source: payload.cyAccountancySource,
         decided_cy_compilation_fee:
           payload.cyCompilationStatus === 'CONFIRMED' ? payload.cyCompilationFee : null,
         decided_cy_compilation_status: payload.cyCompilationStatus,
@@ -1211,6 +1526,13 @@ export function App() {
         decided_mitrs_range_max:
           payload.mitrsStatus === 'RANGE' ? payload.mitrsRangeMax ?? null : null,
         decided_mitrs_source: payload.mitrsSource,
+        decided_other_fee: payload.otherStatus === 'CONFIRMED' ? payload.otherFee ?? 0 : 0,
+        decided_other_status: payload.otherStatus,
+        decided_other_range_min:
+          payload.otherStatus === 'RANGE' ? payload.otherRangeMin ?? null : null,
+        decided_other_range_max:
+          payload.otherStatus === 'RANGE' ? payload.otherRangeMax ?? null : null,
+        decided_other_source: payload.otherSource,
         fee_variance_reason: payload.varianceReason,
         return_origin: null,
       },
@@ -1326,10 +1648,14 @@ export function App() {
     const legacyPrimaryFee =
       payload.cyAuditStatus === 'CONFIRMED' && payload.cyAuditFee !== null
         ? payload.cyAuditFee
+        : payload.cyAccountancyStatus === 'CONFIRMED' && payload.cyAccountancyFee !== null
+        ? payload.cyAccountancyFee
         : payload.cyCompilationStatus === 'CONFIRMED' && payload.cyCompilationFee !== null
         ? payload.cyCompilationFee
         : payload.cyAuditFee !== null
         ? payload.cyAuditFee
+        : payload.cyAccountancyFee !== null
+        ? payload.cyAccountancyFee
         : payload.cyCompilationFee !== null
         ? payload.cyCompilationFee
         : null;
@@ -1358,6 +1684,14 @@ export function App() {
         decided_cy_audit_range_max:
           payload.cyAuditStatus === 'RANGE' ? payload.cyAuditRangeMax ?? null : null,
         decided_cy_audit_source: payload.cyAuditSource,
+        decided_cy_accountancy_fee:
+          payload.cyAccountancyStatus === 'CONFIRMED' ? payload.cyAccountancyFee : null,
+        decided_cy_accountancy_status: payload.cyAccountancyStatus,
+        decided_cy_accountancy_range_min:
+          payload.cyAccountancyStatus === 'RANGE' ? payload.cyAccountancyRangeMin ?? null : null,
+        decided_cy_accountancy_range_max:
+          payload.cyAccountancyStatus === 'RANGE' ? payload.cyAccountancyRangeMax ?? null : null,
+        decided_cy_accountancy_source: payload.cyAccountancySource,
         decided_cy_compilation_fee:
           payload.cyCompilationStatus === 'CONFIRMED' ? payload.cyCompilationFee : null,
         decided_cy_compilation_status: payload.cyCompilationStatus,
@@ -1387,6 +1721,13 @@ export function App() {
         decided_mitrs_range_max:
           payload.mitrsStatus === 'RANGE' ? payload.mitrsRangeMax ?? null : null,
         decided_mitrs_source: payload.mitrsSource,
+        decided_other_fee: payload.otherStatus === 'CONFIRMED' ? payload.otherFee ?? 0 : 0,
+        decided_other_status: payload.otherStatus,
+        decided_other_range_min:
+          payload.otherStatus === 'RANGE' ? payload.otherRangeMin ?? null : null,
+        decided_other_range_max:
+          payload.otherStatus === 'RANGE' ? payload.otherRangeMax ?? null : null,
+        decided_other_source: payload.otherSource,
         fee_variance_reason: payload.varianceReason,
       },
     };
@@ -2353,6 +2694,11 @@ export function App() {
         decided_cy_audit_range_min: null,
         decided_cy_audit_range_max: null,
         decided_cy_audit_source: undefined,
+        decided_cy_accountancy_fee: null,
+        decided_cy_accountancy_status: undefined,
+        decided_cy_accountancy_range_min: null,
+        decided_cy_accountancy_range_max: null,
+        decided_cy_accountancy_source: undefined,
         decided_cy_compilation_fee: null,
         decided_cy_compilation_status: undefined,
         decided_cy_compilation_range_min: null,
@@ -2373,6 +2719,11 @@ export function App() {
         decided_mitrs_range_min: null,
         decided_mitrs_range_max: null,
         decided_mitrs_source: undefined,
+        decided_other_fee: null,
+        decided_other_status: undefined,
+        decided_other_range_min: null,
+        decided_other_range_max: null,
+        decided_other_source: undefined,
       },
     });
 
@@ -2414,302 +2765,99 @@ export function App() {
     return { ok: true };
   };
 
-  const selectedEngagement = selectedEngagementId
-    ? engagements.find((e) => e.engagement_id === selectedEngagementId) ?? null
-    : null;
-  const selectedAllowed =
-    selectedEngagement && evaluateEngagementAccess(currentUser, selectedEngagement).canView
-      ? selectedEngagement
-      : null;
-
-  useEffect(() => {
-    if (!selectedAllowed) return;
-    if (
-      selectedAllowed.status !== 'PENDING_LEVEL_1' &&
-      selectedAllowed.status !== 'PENDING_LEVEL_2'
-    ) {
-      return;
-    }
-    const key = `${selectedAllowed.engagement_id}:${selectedAllowed.status}`;
-    setApproverBaselines((prev) => {
-      if (prev[key]) return prev;
-      return {
-        ...prev,
-        [key]: structuredClone(selectedAllowed),
-      };
-    });
-  }, [selectedAllowed]);
-
   const modalEngagement = independenceModal
     ? engagements.find((e) => e.engagement_id === independenceModal.engagementId) ?? null
     : null;
 
+  const actionableEngagementsCount = engagements.filter((eng) => {
+    const acc = evaluateEngagementAccess(currentUser, eng);
+    if (!acc.canView) return false;
+    return acc.canLevel1Review || acc.canLevel2Review || acc.canSubmit;
+  }).length;
+
   return (
-    <div className="min-h-screen bg-[#EFE8DD] text-[#303841] flex flex-col">
-      {/* Primary Dark Charcoal Navigation Header */}
-      <header className="no-print sticky top-0 z-30 border-b border-white/10 bg-[#303841] text-white">
-        <div className="mx-auto max-w-7xl px-4 sm:px-6">
-          <div className="flex h-14 items-center justify-between gap-4">
-            {/* Brand + Desktop Nav */}
-            <div className="flex items-center gap-4">
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveNav('engagements');
-                  setSelectedEngagementId(null);
-                }}
-                className="flex items-center gap-2 text-left shrink-0"
-              >
-                <span className="h-6 w-1.5 rounded-full bg-[#FF5722]" />
-                <div>
-                  <p className="text-[13px] font-bold tracking-tight whitespace-nowrap">
-                    Ing Wang &amp; Co. (AF-1499) | TJW Group
-                  </p>
-                  <p className="text-[10px] text-[#76ABAE] font-mono whitespace-nowrap">
-                    Time Cost &amp; Engagement System
-                  </p>
-                </div>
-              </button>
+    <div className="min-h-screen bg-[#EFE8DD] text-[#303841] flex">
+      {/* Fixed Collapsible Left Navigation Sidebar */}
+      <LeftNavigationSidebar
+        activeNav={activeNav}
+        onSelectNav={(nav) => {
+          setActiveNav(nav);
+          setSelectedEngagementId(null);
+        }}
+        selectedEngagement={selectedAllowed}
+        actionableCount={actionableEngagementsCount}
+        currentUser={currentUser}
+        unreadNotifCount={unreadNotifCount}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+        onOpenOutbox={() => setIsOutboxOpen(true)}
+        onOpenProfileModal={() => setIsProfileModalOpen(true)}
+        onSignOut={handleSignOut}
+      />
 
-              <nav className="hidden lg:flex items-center gap-1 text-xs font-semibold">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveNav('engagements');
-                    setSelectedEngagementId(null);
-                  }}
-                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 whitespace-nowrap transition-colors ${
-                    activeNav === 'engagements'
-                      ? 'bg-[#76ABAE] text-[#303841]'
-                      : 'text-[#EFE8DD]/85 hover:bg-white/10'
-                  }`}
-                >
-                  <Briefcase className="h-3.5 w-3.5" />
-                  Engagements
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveNav('time_ledger');
-                    setSelectedEngagementId(null);
-                  }}
-                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 whitespace-nowrap transition-colors ${
-                    activeNav === 'time_ledger'
-                      ? 'bg-[#76ABAE] text-[#303841]'
-                      : 'text-[#EFE8DD]/85 hover:bg-white/10'
-                  }`}
-                >
-                  <Clock className="h-3.5 w-3.5" />
-                  Time Cost Ledger
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveNav('rpg7');
-                    setSelectedEngagementId(null);
-                  }}
-                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 whitespace-nowrap transition-colors ${
-                    activeNav === 'rpg7'
-                      ? 'bg-[#76ABAE] text-[#303841]'
-                      : 'text-[#EFE8DD]/85 hover:bg-white/10'
-                  }`}
-                >
-                  <Calculator className="h-3.5 w-3.5" />
-                  MIA RPG 7
-                </button>
-                {hasSystemRole(currentUser, 'SYSTEM_ADMIN') && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveNav('roster');
-                      setSelectedEngagementId(null);
-                    }}
-                    className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 whitespace-nowrap transition-colors ${
-                      activeNav === 'roster'
-                        ? 'bg-[#76ABAE] text-[#303841]'
-                        : 'text-[#EFE8DD]/85 hover:bg-white/10'
-                    }`}
-                  >
-                    <Users className="h-3.5 w-3.5" />
-                    Staff &amp; Admin
-                  </button>
-                )}
-              </nav>
-            </div>
-
-            {/* Right Toolbar: Demo User Switcher + Email Outbox Drawer + Auth 2FA Portal */}
-            <div className="flex items-center gap-2.5">
-              <div className="hidden sm:flex items-center gap-2 rounded-md border border-white/15 bg-white/5 px-2.5 py-1">
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-[#76ABAE] whitespace-nowrap">
-                  Demo Identity:
-                </span>
-                <select
-                  aria-label="Demo User & Role Switcher"
-                  value={currentUser.id}
-                  onChange={(e) => handleDemoUserSwitch(e.target.value)}
-                  className="bg-transparent text-xs font-semibold text-white focus:outline-none max-w-[300px]"
-                >
-                  {roster.map((staff) => (
-                    <option key={staff.id} value={staff.id} className="bg-[#303841] text-white">
-                      {staff.name} — {getIdentityRoleSummary(staff)}
-                      {staff.is_locked ? ' [LOCKED]' : !staff.is_active ? ' [INACTIVE]' : ''}
-                    </option>
-                  ))}
-                </select>
-                {hasSystemRole(currentUser, 'LEVEL_2_APPROVER') && (
-                  <span
-                    title={
-                      currentUser.is_locked
-                        ? 'Partner account locked after 5 failed attempts. Unlock via System Admin in Staff & Admin.'
-                        : isCurrentPartnerPasswordConfigured
-                        ? 'Partner password active. Required for Danger Zone Reset Hours & Delete Submission.'
-                        : 'Demo Partner: You will be prompted to set a Partner password on your first Reset Hours or Delete Submission action (or in Auth & 2FA).'
-                    }
-                    className={`hidden xl:inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap ${
-                      currentUser.is_locked
-                        ? 'bg-[#FF5722] text-white'
-                        : isCurrentPartnerPasswordConfigured
-                        ? 'bg-[#76ABAE]/25 text-[#76ABAE]'
-                        : 'bg-[#FF5722]/25 text-[#EFE8DD]'
-                    }`}
-                  >
-                    {currentUser.is_locked
-                      ? 'Partner Auth: LOCKED'
-                      : isCurrentPartnerPasswordConfigured
-                      ? 'Partner Auth: Active'
-                      : 'Demo Partner: Set Password on Action'}
-                  </span>
-                )}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setIsOutboxOpen(true)}
-                className="relative inline-flex items-center gap-1.5 rounded-md border border-white/20 bg-white/10 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-white/20 whitespace-nowrap"
-              >
-                <Mail className="h-3.5 w-3.5 text-[#76ABAE]" />
-                <span className="hidden md:inline">Outbox</span>
-                {unreadNotifCount > 0 && (
-                  <span className="rounded-full bg-[#FF5722] px-1.5 py-0.5 font-mono text-[10px] font-bold text-white tabular-nums">
-                    {unreadNotifCount}
-                  </span>
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowAuthPortal(true)}
-                className="inline-flex items-center gap-1 rounded-md bg-[#FF5722] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#e64a19] whitespace-nowrap"
-              >
-                <ShieldCheck className="h-3.5 w-3.5" />
-                <span className="hidden md:inline">Auth &amp; 2FA</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setMobileMenuOpen((v) => !v)}
-                className="lg:hidden rounded p-1.5 text-white hover:bg-white/10"
-                aria-label="Toggle menu"
-              >
-                {mobileMenuOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
-              </button>
+      {/* Right Workspace Column (Shifts right of Fixed Sidebar on Desktop, Full-Width on Print) */}
+      <div
+        className={`flex-1 min-w-0 flex flex-col transition-[padding] duration-200 print-full-width ${
+          sidebarCollapsed ? 'lg:pl-16' : 'lg:pl-64'
+        }`}
+      >
+        {/* Compact Mobile Top Bar (< lg only) */}
+        <header className="no-print lg:hidden sticky top-0 z-30 flex h-13 items-center justify-between gap-3 border-b border-white/10 bg-[#303841] px-4 text-white">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Open navigation sidebar"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-white/15 bg-white/5 text-white hover:bg-white/15"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
+            <div className="min-w-0">
+              <p className="text-xs font-bold tracking-tight truncate">
+                ING WANG &amp; CO. (AF-1499)
+              </p>
+              <p className="text-[10px] font-mono text-[#76ABAE] truncate">
+                TJW GROUP · {currentUser.name}
+              </p>
             </div>
           </div>
 
-          {/* Mobile Drawer Menu */}
-          {mobileMenuOpen && (
-            <div className="lg:hidden border-t border-white/10 py-3 space-y-2 text-xs">
-              <div className="pb-2">
-                <label className="block text-[10px] font-semibold uppercase text-[#76ABAE] mb-1">
-                  Switch Demo User
-                </label>
-                <select
-                  value={currentUser.id}
-                  onChange={(e) => {
-                    handleDemoUserSwitch(e.target.value);
-                    setMobileMenuOpen(false);
-                  }}
-                  className="w-full rounded border border-white/20 bg-[#303841] px-2.5 py-1.5 text-xs text-white"
-                >
-                  {roster.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name} — {getIdentityRoleSummary(s)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveNav('engagements');
-                    setSelectedEngagementId(null);
-                    setMobileMenuOpen(false);
-                  }}
-                  className="rounded bg-white/10 px-3 py-1.5 font-semibold"
-                >
-                  Engagements
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveNav('time_ledger');
-                    setSelectedEngagementId(null);
-                    setMobileMenuOpen(false);
-                  }}
-                  className="rounded bg-white/10 px-3 py-1.5 font-semibold"
-                >
-                  Time Cost Ledger
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveNav('rpg7');
-                    setSelectedEngagementId(null);
-                    setMobileMenuOpen(false);
-                  }}
-                  className="rounded bg-white/10 px-3 py-1.5 font-semibold"
-                >
-                  MIA RPG 7
-                </button>
-                {hasSystemRole(currentUser, 'SYSTEM_ADMIN') && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveNav('roster');
-                      setSelectedEngagementId(null);
-                      setMobileMenuOpen(false);
-                    }}
-                    className="rounded bg-white/10 px-3 py-1.5 font-semibold"
-                  >
-                    Staff &amp; Admin
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-      </header>
+          <button
+            type="button"
+            onClick={() => setIsOutboxOpen(true)}
+            aria-label="Open Email Outbox"
+            className="relative inline-flex items-center gap-1.5 rounded-md border border-white/20 bg-white/10 px-2.5 py-1.5 text-xs font-semibold text-white"
+          >
+            <Mail className="h-3.5 w-3.5 text-[#76ABAE]" />
+            {unreadNotifCount > 0 && (
+              <span className="rounded-full bg-[#FF5722] px-1.5 py-0.5 font-mono text-[10px] font-bold text-white tabular-nums">
+                {unreadNotifCount}
+              </span>
+            )}
+          </button>
+        </header>
 
-      {/* Locked / Inactive User Banner if previewing locked account */}
-      {(currentUser.is_locked || !currentUser.is_active) && (
-        <div className="no-print bg-[#FF5722] text-white text-xs px-4 py-2.5 text-center font-semibold flex items-center justify-center gap-2">
-          <Lock className="h-3.5 w-3.5" />
-          <span>
-            {currentUser.name} is {currentUser.is_locked ? 'LOCKED (5 failed login attempts)' : 'NON-ACTIVE'}. Switch to System Admin (Hafiz Rahman) in Staff &amp; Admin to unlock ID.
-          </span>
-        </div>
-      )}
+        {/* Locked / Inactive User Banner if previewing locked account */}
+        {(currentUser.is_locked || !currentUser.is_active) && (
+          <div className="no-print bg-[#FF5722] text-white text-xs px-4 py-2.5 text-center font-semibold flex items-center justify-center gap-2">
+            <Lock className="h-3.5 w-3.5" />
+            <span>
+              {currentUser.name} is {currentUser.is_locked ? 'LOCKED (5 failed login attempts)' : 'NON-ACTIVE'}. Switch to System Admin (Hafiz Rahman) in Staff &amp; Admin to unlock ID.
+            </span>
+          </div>
+        )}
 
-      {/* Toast Feedback */}
-      {toastMessage && (
-        <div className="no-print fixed bottom-5 right-5 z-40 rounded-md bg-[#303841] px-4 py-3 text-xs font-medium text-white shadow-lg border-b-2 border-[#FF5722] max-w-sm">
-          {toastMessage}
-        </div>
-      )}
+        {/* Toast Feedback */}
+        {toastMessage && (
+          <div className="no-print fixed bottom-5 right-5 z-40 rounded-md bg-[#303841] px-4 py-3 text-xs font-medium text-white shadow-lg border-b-2 border-[#FF5722] max-w-sm">
+            {toastMessage}
+          </div>
+        )}
 
-      {/* Main Content */}
-      <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6">
+        {/* Main Content */}
+        <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 print-full-width">
         {selectedEngagementId && !selectedAllowed ? (
           <div className="mx-auto max-w-xl rounded-lg border border-[#FECACA] bg-white p-8 text-center space-y-4">
             <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-[#FEF2F2] text-[#B91C1C]">
@@ -2949,7 +3097,8 @@ export function App() {
             onCreateNew={handleCreateNewEngagement}
           />
         )}
-      </main>
+        </main>
+      </div>
 
       {/* Email Notification Outbox Drawer */}
       <NotificationDrawer
@@ -2982,6 +3131,16 @@ export function App() {
         onOpenIndependenceLink={(engId, targetUid) =>
           setIndependenceModal({ engagementId: engId, targetUserId: targetUid })
         }
+      />
+
+      {/* My Profile & Security Self-Service Modal */}
+      <MyProfileModal
+        isOpen={isProfileModalOpen}
+        onClose={() => setIsProfileModalOpen(false)}
+        currentUser={currentUser}
+        roster={roster}
+        onSaveProfile={handleUpdateMyProfile}
+        onChangePassword={handleChangeMyPassword}
       />
 
       {/* Independence Declaration & E-Sign Modal (Audit Only) */}

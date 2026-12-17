@@ -2,6 +2,7 @@ import type {
   ActingCapacity,
   AdminSystemRole,
   AuditEngagement,
+  Department,
   EngagementRole,
   StaffMember,
   SystemRole,
@@ -354,8 +355,8 @@ export function evaluateEngagementAccess(
   const canAmendConfirmedFee = isApproved && isL2Approver && isInUserDept;
 
   // Client particulars (Company Registration Number, Year Started Handling Audit, Company Address)
-  // remain always editable for authorized viewers without altering locked fee figures.
-  const canEditAuditLetterDetails = canView;
+  // remain always editable for authorized Audit viewers without altering locked fee figures.
+  const canEditAuditLetterDetails = isAudit && canView;
 
   const canSubmit = canEditDraft;
 
@@ -371,7 +372,7 @@ export function evaluateEngagementAccess(
   const canManageSecondExtension =
     isAudit && isApproved && ((isL2Approver && isInUserDept) || isSystemAdmin);
 
-  // Direct Engagement Team + Approvers Access to Proposed Audit Fee Letter (.docx & .pdf) + Mark Work Completed
+  // Direct Engagement Team + Approvers Access to Proposed Audit Fee Letter (.docx & .pdf) + Mark Work Completed (Audit Only)
   const canAccessFeeLetterPanel =
     isAudit &&
     isApproved &&
@@ -416,6 +417,28 @@ export function evaluateEngagementAccess(
     isSelfApprovalBlocked: selfBlocked,
     accessModeLabel,
   };
+}
+
+const ALL_DEPARTMENTS: Department[] = ['AUDIT', 'ACCOUNTS', 'FINANCE'];
+
+export function getAllowedDepartmentsForCreation(
+  user: StaffMember | null | undefined
+): Department[] {
+  if (!user || !user.is_active || user.is_locked) return [];
+  if (hasSystemRole(user, 'SYSTEM_ADMIN')) {
+    return [...ALL_DEPARTMENTS];
+  }
+  const assigned = Array.isArray(user.departments)
+    ? user.departments.filter((d): d is Department => ALL_DEPARTMENTS.includes(d))
+    : [];
+  return Array.from(new Set(assigned));
+}
+
+export function isDepartmentAllowedForUser(
+  user: StaffMember | null | undefined,
+  department: Department
+): boolean {
+  return getAllowedDepartmentsForCreation(user).includes(department);
 }
 
 export function canUserCreateEngagement(user: StaffMember): boolean {

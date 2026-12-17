@@ -11,7 +11,7 @@ import {
   WidthType,
 } from 'docx';
 import type { AuditEngagement, IndependenceSignOff, StaffMember } from '../types/audit';
-import { getDefaultPartner } from '../data/roster';
+import { resolveStaffPosition } from '../data/roster';
 import { hasEngagementRole, hasSystemRole } from './permissions';
 import { getEngagementJobReference, getSafeReferenceFilenamePart } from './rpg7';
 
@@ -70,7 +70,10 @@ export function getEngagementPositionTitle(
   teamRole: IndependenceSignOff['team_role'],
   staff?: StaffMember
 ): string {
-  if (teamRole === 'PARTNER') return 'Audit Partner';
+  const assignedPosition = resolveStaffPosition(staff);
+  if (assignedPosition) return assignedPosition;
+
+  if (teamRole === 'PARTNER') return 'Engagement Partner';
   if (teamRole === 'SECOND_REVIEWER') {
     if (
       hasEngagementRole(staff, 'SECOND_REVIEWER') ||
@@ -78,13 +81,13 @@ export function getEngagementPositionTitle(
     ) {
       return 'Audit Manager';
     }
-    return 'Audit Supervisor (2nd Reviewer)';
+    return 'Audit Supervisor';
   }
   if (teamRole === 'FIRST_REVIEWER') return 'Audit Supervisor';
   // JOB_PIC
-  if (staff?.executor_tier === 'L3') return 'Audit Assistant Manager';
-  if (staff?.executor_tier === 'L2') return 'Audit Senior';
-  return 'Audit Executive';
+  if (staff?.executor_tier === 'L3') return 'Assistant Audit Manager';
+  if (staff?.executor_tier === 'L2') return 'Senior Audit Associate';
+  return 'Audit Associate';
 }
 
 /**
@@ -116,14 +119,16 @@ export function buildEffectiveIndependenceDeclarations(
     const existing = existingByUser.get(userId);
     if (!staff && !existing) return;
 
+    const livePosition = resolveStaffPosition(staff);
+
     seen.add(userId);
     ordered.push({
       user_id: userId,
-      user_name: existing?.user_name || staff?.name || 'Team Member',
-      user_email: existing?.user_email || staff?.email || '',
+      user_name: staff?.name || existing?.user_name || 'Team Member',
+      user_email: staff?.email || existing?.user_email || '',
       team_role: existing?.team_role || teamRole,
       position_title:
-        existing?.position_title || getEngagementPositionTitle(teamRole, staff),
+        livePosition || existing?.position_title || getEngagementPositionTitle(teamRole, staff),
       status: existing?.status || 'PENDING',
       confirmed_at: existing?.confirmed_at,
       declaration_date: existing?.declaration_date,
@@ -142,29 +147,13 @@ export function buildEffectiveIndependenceDeclarations(
   }
 
   const finalReviewerIds =
-    engagement.team_assignment.final_reviewer_ids &&
-    engagement.team_assignment.final_reviewer_ids.length > 0
+    engagement.team_assignment.final_reviewer_ids !== undefined
       ? engagement.team_assignment.final_reviewer_ids
       : engagement.team_assignment.partner_id
       ? [engagement.team_assignment.partner_id]
-      : getDefaultPartner(roster, engagement.department)?.id
-      ? [getDefaultPartner(roster, engagement.department)!.id]
       : [];
   for (const id of finalReviewerIds) {
     pushUser(id, 'PARTNER');
-  }
-
-  // Preserve any additional already-recorded declarations not in current team arrays
-  for (const decl of engagement.independence.declarations || []) {
-    if (!seen.has(decl.user_id)) {
-      seen.add(decl.user_id);
-      const staff = roster.find((s) => s.id === decl.user_id);
-      ordered.push({
-        ...decl,
-        position_title:
-          decl.position_title || getEngagementPositionTitle(decl.team_role, staff),
-      });
-    }
   }
 
   return ordered;

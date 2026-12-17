@@ -40,6 +40,7 @@ import {
   getConfirmedFeeBreakdown,
   getDepartmentFirmEntity,
   getDepartmentLabel,
+  getOtherFeeDisplayLabel,
   getPriorFeesRowBreakdown,
   getQuotationRowBreakdown,
   getRpg7BasisRank,
@@ -89,14 +90,24 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
 
   const showAuditInput =
     selectedFeeTypes.includes('AUDIT_FEE') || selectedFeeTypes.length === 0;
+  const showAccountancyInput = selectedFeeTypes.includes('ACCOUNTANCY_FEE');
   const showCompilationInput = selectedFeeTypes.includes('COMPILATION_FEE');
   const showMbrsInput = selectedFeeTypes.includes('MBRS_CONVERSION_FEE');
   const showTaxInput = selectedFeeTypes.includes('TAX_FEE');
   const showMitrsInput = selectedFeeTypes.includes('MITRS_SUBMISSION_FEE');
+  const showOtherInput = selectedFeeTypes.includes('OTHER_FEE');
+  const otherFeeLabel = getOtherFeeDisplayLabel(engagement.client_info.other_fee_description);
 
   const isAlreadyApproved = engagement.status === 'APPROVED_COMPLETED';
 
-  type PartnerFeeKey = 'audit' | 'compilation' | 'mbrs' | 'tax' | 'mitrs';
+  type PartnerFeeKey =
+    | 'audit'
+    | 'accountancy'
+    | 'compilation'
+    | 'mbrs'
+    | 'tax'
+    | 'mitrs'
+    | 'other';
   type PartnerFeeMode = 'FIXED' | 'SUGGESTED' | 'RANGE' | 'TO_BE_DECIDED';
   type SuggestedFeeSource = 'PART_B' | 'PART_C' | 'PART_D';
 
@@ -111,6 +122,14 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
 
   const createEmptyFeeInputs = (): Record<PartnerFeeKey, PartnerFeeInputState> => ({
     audit: {
+      mode: 'FIXED',
+      fixedValue: '',
+      rangeMin: '',
+      rangeMax: '',
+      suggestedSource: null,
+      suggestedIsRange: false,
+    },
+    accountancy: {
       mode: 'FIXED',
       fixedValue: '',
       rangeMin: '',
@@ -143,6 +162,14 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
       suggestedIsRange: false,
     },
     mitrs: {
+      mode: 'FIXED',
+      fixedValue: '',
+      rangeMin: '',
+      rangeMax: '',
+      suggestedSource: null,
+      suggestedIsRange: false,
+    },
+    other: {
       mode: 'FIXED',
       fixedValue: '',
       rangeMin: '',
@@ -229,23 +256,30 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
   };
 
   const parsedAudit = parseFeeState(feeInputs.audit);
+  const parsedAccountancy = parseFeeState(feeInputs.accountancy);
   const parsedCompilation = parseFeeState(feeInputs.compilation);
   const parsedMbrs = parseFeeState(feeInputs.mbrs);
   const parsedTax = parseFeeState(feeInputs.tax);
   const parsedMitrs = parseFeeState(feeInputs.mitrs);
+  const parsedOther = parseFeeState(feeInputs.other);
 
   const confirmedAuditNumeric = showAuditInput && parsedAudit.isFixedValid ? parsedAudit.fixedNum : 0;
+  const confirmedAccountancyNumeric =
+    showAccountancyInput && parsedAccountancy.isFixedValid ? parsedAccountancy.fixedNum : 0;
   const confirmedCompilationNumeric =
     showCompilationInput && parsedCompilation.isFixedValid ? parsedCompilation.fixedNum : 0;
   const confirmedMbrsNumeric = showMbrsInput && parsedMbrs.isFixedValid ? parsedMbrs.fixedNum : 0;
   const confirmedTaxNumeric = showTaxInput && parsedTax.isFixedValid ? parsedTax.fixedNum : 0;
   const confirmedMitrsNumeric = showMitrsInput && parsedMitrs.isFixedValid ? parsedMitrs.fixedNum : 0;
+  const confirmedOtherNumeric = showOtherInput && parsedOther.isFixedValid ? parsedOther.fixedNum : 0;
   const totalConfirmedPreview =
     confirmedAuditNumeric +
+    confirmedAccountancyNumeric +
     confirmedCompilationNumeric +
     confirmedMbrsNumeric +
     confirmedTaxNumeric +
-    confirmedMitrsNumeric;
+    confirmedMitrsNumeric +
+    confirmedOtherNumeric;
   const [isVerifyingAi, setIsVerifyingAi] = useState(false);
   const [verifyError, setVerifyError] = useState('');
   const [previewDocId, setPreviewDocId] = useState<string>(
@@ -314,6 +348,15 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
         )
       : engagement.approvals.decided_cy_audit_fee ?? 0;
 
+  const approvedAccountancyChartAmount =
+    engagement.approvals.decided_cy_accountancy_status === 'RANGE'
+      ? Math.round(
+          ((engagement.approvals.decided_cy_accountancy_range_min ?? 0) +
+            (engagement.approvals.decided_cy_accountancy_range_max ?? 0)) /
+            2
+        )
+      : engagement.approvals.decided_cy_accountancy_fee ?? 0;
+
   const approvedCompilationChartAmount =
     engagement.approvals.decided_cy_compilation_status === 'RANGE'
       ? Math.round(
@@ -323,13 +366,15 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
         )
       : engagement.approvals.decided_cy_compilation_fee ?? 0;
 
-  const approvedPrimaryFallback = approvedAuditChartAmount + approvedCompilationChartAmount;
+  const approvedPrimaryFallback =
+    approvedAuditChartAmount + approvedAccountancyChartAmount + approvedCompilationChartAmount;
 
   const chartPartnerAmount =
     isAlreadyApproved && !isRevisingApprovedFee
-      ? approvedPrimaryFallback
-      : showAuditInput || showCompilationInput
+      ? approvedPrimaryFallback || getConfirmedFeeBreakdown(engagement).totalConfirmed
+      : showAuditInput || showAccountancyInput || showCompilationInput
       ? (showAuditInput ? parsedAudit.chartPreviewNum : 0) +
+        (showAccountancyInput ? parsedAccountancy.chartPreviewNum : 0) +
         (showCompilationInput ? parsedCompilation.chartPreviewNum : 0)
       : totalConfirmedPreview;
 
@@ -657,13 +702,26 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
 
         {/* Partner Fee Inputs & Approval Actions (or Locked Read-Only Record after Approval) */}
         {((canReview && !isSelfApprovalBlocked) || isAlreadyApproved) && (() => {
-          const priorFeeRows = getPriorFeesRowBreakdown(engagement.prior_fees);
-          const quotationRows = getQuotationRowBreakdown(engagement.quotation);
+          const otherFeeBreakdownOpts = {
+            includeOther: showOtherInput,
+            otherFeeDescription: engagement.client_info.other_fee_description,
+          };
+          const priorFeeRows = getPriorFeesRowBreakdown(
+            engagement.prior_fees,
+            otherFeeBreakdownOpts
+          );
+          const quotationRows = getQuotationRowBreakdown(
+            engagement.quotation,
+            otherFeeBreakdownOpts
+          );
           const quotationStatusText = !engagement.quotation.quotation_issued
             ? 'Not Issued'
             : 'Issued';
           const tuAccountsDoneByDept = isAccountsDoneByTu(engagement.tu_confirmed_fees);
-          const tuFeeRows = getTuConfirmedFeesRowBreakdown(engagement.tu_confirmed_fees);
+          const tuFeeRows = getTuConfirmedFeesRowBreakdown(
+            engagement.tu_confirmed_fees,
+            otherFeeBreakdownOpts
+          );
 
           interface SuggestedFeeOption {
             source: SuggestedFeeSource;
@@ -719,8 +777,8 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
               }
             }
 
-            // Part D (TU Confirmed — Audit only)
-            if (isAudit && tuAccountsDoneByDept) {
+            // Part D (TU Confirmed — All Departments)
+            if (tuAccountsDoneByDept) {
               const tuRow = tuFeeRows.find((r) => r.key === feeKey);
               if (tuRow && !tuRow.isNa && tuRow.amount > 0) {
                 options.push({
@@ -752,11 +810,21 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
                   },
                 ]
               : []),
+            ...(showAccountancyInput
+              ? [
+                  {
+                    key: 'accountancy' as const,
+                    label: 'Current Year Accountancy Fee (RM)',
+                    isPrimary: false,
+                    parsed: parsedAccountancy,
+                  },
+                ]
+              : []),
             ...(showCompilationInput
               ? [
                   {
                     key: 'compilation' as const,
-                    label: 'Current Year Compilation Fee (RM) *',
+                    label: 'Current Year Compilation Fee (Unaudit) (RM) *',
                     isPrimary: true,
                     parsed: parsedCompilation,
                   },
@@ -789,6 +857,16 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
                     label: 'MITRS Submission Fee (RM)',
                     isPrimary: false,
                     parsed: parsedMitrs,
+                  },
+                ]
+              : []),
+            ...(showOtherInput
+              ? [
+                  {
+                    key: 'other' as const,
+                    label: `${otherFeeLabel} (RM)`,
+                    isPrimary: false,
+                    parsed: parsedOther,
                   },
                 ]
               : []),
@@ -921,6 +999,14 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
                 ap.decided_cy_audit_range_max,
                 ap.decided_cy_audit_source
               ),
+              accountancy: buildFeeInputFromSaved(
+                'accountancy',
+                ap.decided_cy_accountancy_status,
+                ap.decided_cy_accountancy_fee,
+                ap.decided_cy_accountancy_range_min,
+                ap.decided_cy_accountancy_range_max,
+                ap.decided_cy_accountancy_source
+              ),
               compilation: buildFeeInputFromSaved(
                 'compilation',
                 ap.decided_cy_compilation_status,
@@ -953,6 +1039,14 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
                 ap.decided_mitrs_range_max,
                 ap.decided_mitrs_source
               ),
+              other: buildFeeInputFromSaved(
+                'other',
+                ap.decided_other_status,
+                ap.decided_other_fee,
+                ap.decided_other_range_min,
+                ap.decided_other_range_max,
+                ap.decided_other_source
+              ),
             });
             setReason(ap.fee_variance_reason || '');
             setRevisionReason('');
@@ -976,6 +1070,24 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
             cyAuditRangeMax:
               showAuditInput && parsedAudit.isRangeValid ? parsedAudit.maxNum : null,
             cyAuditSource: toSourceTag(showAuditInput, feeInputs.audit, parsedAudit),
+            cyAccountancyFee:
+              showAccountancyInput && parsedAccountancy.isFixedValid
+                ? parsedAccountancy.fixedNum
+                : null,
+            cyAccountancyStatus: toEffectiveStatus(showAccountancyInput, parsedAccountancy),
+            cyAccountancyRangeMin:
+              showAccountancyInput && parsedAccountancy.isRangeValid
+                ? parsedAccountancy.minNum
+                : null,
+            cyAccountancyRangeMax:
+              showAccountancyInput && parsedAccountancy.isRangeValid
+                ? parsedAccountancy.maxNum
+                : null,
+            cyAccountancySource: toSourceTag(
+              showAccountancyInput,
+              feeInputs.accountancy,
+              parsedAccountancy
+            ),
             cyCompilationFee:
               showCompilationInput && parsedCompilation.isFixedValid
                 ? parsedCompilation.fixedNum
@@ -1009,6 +1121,11 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
             mitrsRangeMin: showMitrsInput && parsedMitrs.isRangeValid ? parsedMitrs.minNum : null,
             mitrsRangeMax: showMitrsInput && parsedMitrs.isRangeValid ? parsedMitrs.maxNum : null,
             mitrsSource: toSourceTag(showMitrsInput, feeInputs.mitrs, parsedMitrs),
+            otherFee: showOtherInput && parsedOther.isFixedValid ? parsedOther.fixedNum : 0,
+            otherStatus: toEffectiveStatus(showOtherInput, parsedOther),
+            otherRangeMin: showOtherInput && parsedOther.isRangeValid ? parsedOther.minNum : null,
+            otherRangeMax: showOtherInput && parsedOther.isRangeValid ? parsedOther.maxNum : null,
+            otherSource: toSourceTag(showOtherInput, feeInputs.other, parsedOther),
             varianceReason: reason.trim(),
           });
 
@@ -1353,19 +1470,21 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
           };
 
           const feeComparisonRows: Array<{
-            key: 'audit' | 'compilation' | 'mbrs' | 'tax' | 'mitrs';
+            key: PartnerFeeKey;
             label: string;
             partB: { text: string; isEmpty: boolean; isNote?: boolean };
             partC: { text: string; isEmpty: boolean };
             partD: { text: string; isEmpty: boolean };
           }> = (
             [
-              { key: 'audit', label: 'Audit Fee' },
-              { key: 'compilation', label: 'Compilation Fee' },
-              { key: 'mbrs', label: 'MBRS Conversion Fee' },
-              { key: 'tax', label: 'Tax Fee' },
-              { key: 'mitrs', label: 'MITRS Submission Fee' },
-            ] as const
+              { key: 'audit' as const, label: 'Audit Fee' },
+              { key: 'accountancy' as const, label: 'Accountancy Fee' },
+              { key: 'compilation' as const, label: 'Compilation Fee (Unaudit)' },
+              { key: 'mbrs' as const, label: 'MBRS Conversion Fee' },
+              { key: 'tax' as const, label: 'Tax Fee' },
+              { key: 'mitrs' as const, label: 'MITRS Submission Fee' },
+              ...(showOtherInput ? [{ key: 'other' as const, label: otherFeeLabel }] : []),
+            ]
           ).map(({ key, label }) => {
             const priorRow = priorFeeRows.find((r) => r.key === key);
             const quoteRow = quotationRows.find((r) => r.key === key);
@@ -1406,7 +1525,10 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
           });
 
           return (
-            <div className="relative rounded-xl border-2 border-[#FF5722] border-l-[6px] bg-[#FFF5F2]/55">
+            <div
+              id="section-partner-fee"
+              className="scroll-mt-6 relative rounded-xl border-2 border-[#FF5722] border-l-[6px] bg-[#FFF5F2]/55"
+            >
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-t-[10px] border-b border-[#FF5722]/25 bg-[#FFF5F2] px-4 py-2">
                 <h3 className="text-xs font-bold uppercase tracking-wide text-[#FF5722]">
                   Partner Final Fee Determination
@@ -1558,17 +1680,13 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
                                       {quotationStatusText}
                                     </strong>
                                   </span>
-                                  {isAudit && (
-                                    <>
-                                      <span className="text-[#94A3B8]">·</span>
-                                      <span>
-                                        TU Accounts:{' '}
-                                        <strong className="font-semibold text-[#1E293B]">
-                                          {tuAccountsDoneByDept ? 'Yes' : 'No'}
-                                        </strong>
-                                      </span>
-                                    </>
-                                  )}
+                                  <span className="text-[#94A3B8]">·</span>
+                                  <span>
+                                    TU Accounts:{' '}
+                                    <strong className="font-semibold text-[#1E293B]">
+                                      {tuAccountsDoneByDept ? 'Yes' : 'No'}
+                                    </strong>
+                                  </span>
                                 </div>
                               </div>
 
@@ -1585,11 +1703,9 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
                                       <th className="px-2 py-1.5 text-right whitespace-nowrap">
                                         Quotation
                                       </th>
-                                      {isAudit && (
-                                        <th className="px-2.5 py-1.5 text-right whitespace-nowrap">
-                                          TU Confirmed
-                                        </th>
-                                      )}
+                                      <th className="px-2.5 py-1.5 text-right whitespace-nowrap">
+                                        TU Confirmed
+                                      </th>
                                     </tr>
                                   </thead>
                                   <tbody className="divide-y divide-[#E2DDD5]">
@@ -1627,17 +1743,15 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
                                         >
                                           {row.partC.text}
                                         </td>
-                                        {isAudit && (
-                                          <td
-                                            className={`px-2.5 py-1.5 text-right font-mono tabular-nums whitespace-nowrap ${
-                                              row.partD.isEmpty
-                                                ? 'text-[#64748B]'
-                                                : 'font-semibold text-[#1E293B]'
-                                            }`}
-                                          >
-                                            {row.partD.text}
-                                          </td>
-                                        )}
+                                        <td
+                                          className={`px-2.5 py-1.5 text-right font-mono tabular-nums whitespace-nowrap ${
+                                            row.partD.isEmpty
+                                              ? 'text-[#64748B]'
+                                              : 'font-semibold text-[#1E293B]'
+                                          }`}
+                                        >
+                                          {row.partD.text}
+                                        </td>
                                       </tr>
                                     ))}
                                   </tbody>
@@ -1679,7 +1793,10 @@ export const PartnerPricingDesk: React.FC<PartnerPricingDeskProps> = ({
 
                   <span className="inline-flex items-center rounded-md border border-[#FF5722]/40 bg-white px-2.5 py-0.5 text-[11px] font-bold text-[#303841]">
                     {selectedFeeTypes.length > 1 ? 'Fee Types: ' : 'Fee Type: '}
-                    {getTargetFeeCategoriesLabel(selectedFeeTypes)}
+                    {getTargetFeeCategoriesLabel(
+                      selectedFeeTypes,
+                      engagement.client_info.other_fee_description
+                    )}
                   </span>
                 </div>
               </div>

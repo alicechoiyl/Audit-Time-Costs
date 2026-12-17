@@ -8,6 +8,130 @@ import type {
 } from '../types/audit';
 
 const STORAGE_ROSTER_KEY = 'meridian_timecost_roster_v6';
+const STORAGE_POSITIONS_KEY = 'meridian_timecost_positions_v1';
+
+export const DEFAULT_SEED_PASSWORD = '123456';
+
+export const DEFAULT_POSITION_DESCRIPTIONS: string[] = [
+  'Audit Associate',
+  'Senior Audit Associate',
+  'Audit Semi-Senior',
+  'Audit Supervisor',
+  'Assistant Audit Manager',
+  'Audit Manager',
+  'Engagement Partner',
+  'Managing Partner',
+  'Accounts Executive',
+  'Finance Executive',
+  'System Administrator',
+];
+
+const LEGACY_TITLE_TO_POSITION: Record<string, string> = {
+  'Audit Associate (Executor L1)': 'Audit Associate',
+  'Senior Associate (Executor L2)': 'Senior Audit Associate',
+  'Accounts & Finance Executive (Executor L3)': 'Accounts Executive',
+  'Audit Supervisor (1st Reviewer)': 'Audit Supervisor',
+  'Audit Manager (2nd Reviewer · Level 1 Approver)': 'Audit Manager',
+  'Audit Partner (Final Reviewer · Level 2 Approver)': 'Engagement Partner',
+  'Managing Partner (Final Reviewer · Level 2 Approver)': 'Managing Partner',
+  'System Administrator': 'System Administrator',
+  'Staff Member': 'Audit Associate',
+};
+
+const SEED_ID_DEFAULT_POSITION: Record<string, string> = {
+  'staff-weijie': 'Audit Associate',
+  'staff-aina': 'Senior Audit Associate',
+  'staff-kevin': 'Accounts Executive',
+  'staff-meiling': 'Audit Supervisor',
+  'staff-aminah': 'Audit Manager',
+  'staff-darren': 'Engagement Partner',
+  'staff-grace': 'Managing Partner',
+  'staff-hafiz': 'System Administrator',
+};
+
+export function getStoredPositionDescriptions(): string[] {
+  try {
+    const saved = localStorage.getItem(STORAGE_POSITIONS_KEY);
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed)) {
+        const cleaned = Array.from(
+          new Set(
+            parsed
+              .map((item) => (typeof item === 'string' ? item.trim() : ''))
+              .filter((item) => item.length > 0)
+          )
+        );
+        if (cleaned.length > 0) return cleaned;
+      }
+    }
+  } catch {
+    // Fallback to default starter list
+  }
+  savePositionDescriptions(DEFAULT_POSITION_DESCRIPTIONS);
+  return [...DEFAULT_POSITION_DESCRIPTIONS];
+}
+
+export function savePositionDescriptions(positions: string[]): void {
+  try {
+    const cleaned = Array.from(
+      new Set(positions.map((item) => item.trim()).filter((item) => item.length > 0))
+    );
+    localStorage.setItem(STORAGE_POSITIONS_KEY, JSON.stringify(cleaned));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function resolveStaffPosition(staff?: Partial<StaffMember> | null): string {
+  if (!staff) return '';
+  const rawPosition = typeof staff.position === 'string' ? staff.position.trim() : '';
+  if (rawPosition) {
+    return LEGACY_TITLE_TO_POSITION[rawPosition] || rawPosition;
+  }
+  const rawTitle = typeof staff.title === 'string' ? staff.title.trim() : '';
+  if (rawTitle) {
+    if (LEGACY_TITLE_TO_POSITION[rawTitle]) {
+      return LEGACY_TITLE_TO_POSITION[rawTitle];
+    }
+    return rawTitle;
+  }
+  if (staff.id && SEED_ID_DEFAULT_POSITION[staff.id]) {
+    return SEED_ID_DEFAULT_POSITION[staff.id];
+  }
+  const sysRoles = staff.system_roles || [];
+  const engRoles = staff.engagement_roles || [];
+  if (sysRoles.includes('SYSTEM_ADMIN') && engRoles.length === 0) {
+    return 'System Administrator';
+  }
+  if (engRoles.includes('FINAL_REVIEWER') || sysRoles.includes('LEVEL_2_APPROVER')) {
+    return 'Engagement Partner';
+  }
+  if (engRoles.includes('SECOND_REVIEWER') || sysRoles.includes('LEVEL_1_APPROVER')) {
+    return 'Audit Manager';
+  }
+  if (engRoles.includes('FIRST_REVIEWER')) {
+    return 'Audit Supervisor';
+  }
+  if (staff.departments?.includes('ACCOUNTS') && !staff.departments.includes('AUDIT')) {
+    return 'Accounts Executive';
+  }
+  if (staff.departments?.includes('FINANCE') && !staff.departments.includes('AUDIT')) {
+    return 'Finance Executive';
+  }
+  return staff.executor_tier === 'L2' ? 'Senior Audit Associate' : 'Audit Associate';
+}
+
+export const SEED_STAFF_IDS = [
+  'staff-weijie',
+  'staff-aina',
+  'staff-kevin',
+  'staff-meiling',
+  'staff-aminah',
+  'staff-darren',
+  'staff-grace',
+  'staff-hafiz',
+] as const;
 
 const VALID_ENGAGEMENT_ROLES: EngagementRole[] = [
   'EXECUTOR',
@@ -100,8 +224,18 @@ export function normalizeStaffMember(raw: Partial<StaffMember>): StaffMember {
         ) as Department[])
       : ['AUDIT'];
 
+  const resolvedPosition = resolveStaffPosition({
+    ...raw,
+    engagement_roles: engagementRoles,
+    system_roles: systemRoles,
+    departments: departments.length > 0 ? departments : ['AUDIT'],
+    executor_tier: (raw.executor_tier as StaffMember['executor_tier']) || 'L1',
+  });
+
   return {
     ...(raw as StaffMember),
+    position: resolvedPosition,
+    title: resolvedPosition,
     engagement_roles: engagementRoles,
     system_roles: systemRoles,
     roles: derivedRoles,
@@ -121,7 +255,8 @@ export function createSeedRoster(): StaffMember[] {
     {
       id: 'staff-weijie',
       name: 'Lim Wei Jie',
-      title: 'Audit Associate (Executor L1)',
+      title: 'Audit Associate',
+      position: 'Audit Associate',
       engagement_roles: ['EXECUTOR'],
       system_roles: [],
       departments: ['AUDIT'],
@@ -135,7 +270,8 @@ export function createSeedRoster(): StaffMember[] {
     {
       id: 'staff-aina',
       name: 'Nurul Aina',
-      title: 'Senior Associate (Executor L2)',
+      title: 'Senior Audit Associate',
+      position: 'Senior Audit Associate',
       engagement_roles: ['EXECUTOR'],
       system_roles: [],
       departments: ['AUDIT', 'ACCOUNTS'],
@@ -149,7 +285,8 @@ export function createSeedRoster(): StaffMember[] {
     {
       id: 'staff-kevin',
       name: 'Kevin Tan',
-      title: 'Accounts & Finance Executive (Executor L3)',
+      title: 'Accounts Executive',
+      position: 'Accounts Executive',
       engagement_roles: ['EXECUTOR'],
       system_roles: [],
       departments: ['ACCOUNTS', 'FINANCE'],
@@ -163,7 +300,8 @@ export function createSeedRoster(): StaffMember[] {
     {
       id: 'staff-meiling',
       name: 'Chong Mei Ling',
-      title: 'Audit Supervisor (1st Reviewer)',
+      title: 'Audit Supervisor',
+      position: 'Audit Supervisor',
       engagement_roles: ['FIRST_REVIEWER'],
       system_roles: [],
       departments: ['AUDIT'],
@@ -177,7 +315,8 @@ export function createSeedRoster(): StaffMember[] {
     {
       id: 'staff-aminah',
       name: 'Siti Aminah',
-      title: 'Audit Manager (2nd Reviewer · Level 1 Approver)',
+      title: 'Audit Manager',
+      position: 'Audit Manager',
       engagement_roles: ['SECOND_REVIEWER'],
       system_roles: ['LEVEL_1_APPROVER'],
       departments: ['AUDIT', 'ACCOUNTS', 'FINANCE'],
@@ -191,7 +330,8 @@ export function createSeedRoster(): StaffMember[] {
     {
       id: 'staff-darren',
       name: 'Darren Goh',
-      title: 'Audit Partner (Final Reviewer · Level 2 Approver)',
+      title: 'Engagement Partner',
+      position: 'Engagement Partner',
       engagement_roles: ['FINAL_REVIEWER'],
       system_roles: ['LEVEL_2_APPROVER'],
       departments: ['AUDIT'],
@@ -205,7 +345,8 @@ export function createSeedRoster(): StaffMember[] {
     {
       id: 'staff-grace',
       name: 'Datin Grace Lee',
-      title: 'Managing Partner (Final Reviewer · Level 2 Approver)',
+      title: 'Managing Partner',
+      position: 'Managing Partner',
       engagement_roles: ['FINAL_REVIEWER'],
       system_roles: ['LEVEL_2_APPROVER'],
       departments: ['AUDIT', 'ACCOUNTS', 'FINANCE'],
@@ -220,6 +361,7 @@ export function createSeedRoster(): StaffMember[] {
       id: 'staff-hafiz',
       name: 'Hafiz Rahman',
       title: 'System Administrator',
+      position: 'System Administrator',
       engagement_roles: [],
       system_roles: ['SYSTEM_ADMIN'],
       departments: ['AUDIT', 'ACCOUNTS', 'FINANCE'],

@@ -253,7 +253,11 @@ export const BudgetSummaryPdfModal: React.FC<BudgetSummaryPdfModalProps> = ({
 
                 {/* 2-Row Compact Client Metadata Box */}
                 <div className="mt-3.5 overflow-hidden rounded border border-[#E2DDD5] bg-white">
-                  <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[#E2DDD5]">
+                  <div
+                    className={`grid grid-cols-1 divide-y sm:divide-y-0 sm:divide-x divide-[#E2DDD5] ${
+                      isAudit ? 'sm:grid-cols-4' : 'sm:grid-cols-2'
+                    }`}
+                  >
                     <div className="px-3 py-2">
                       <p className="text-[9.5px] font-bold uppercase tracking-wider text-[#64748B]">
                         Company&apos;s Name
@@ -262,14 +266,16 @@ export const BudgetSummaryPdfModal: React.FC<BudgetSummaryPdfModalProps> = ({
                         {engagement.client_info.client_name || 'Untitled Engagement'}
                       </p>
                     </div>
-                    <div className="px-3 py-2">
-                      <p className="text-[9.5px] font-bold uppercase tracking-wider text-[#64748B]">
-                        Company Registration No.
-                      </p>
-                      <p className="mt-0.5 font-mono text-xs text-[#1E293B] tabular-nums">
-                        {engagement.client_info.registration_no || '—'}
-                      </p>
-                    </div>
+                    {isAudit && (
+                      <div className="px-3 py-2">
+                        <p className="text-[9.5px] font-bold uppercase tracking-wider text-[#64748B]">
+                          Company Registration No.
+                        </p>
+                        <p className="mt-0.5 font-mono text-xs text-[#1E293B] tabular-nums">
+                          {engagement.client_info.registration_no || '—'}
+                        </p>
+                      </div>
+                    )}
                     <div className="px-3 py-2">
                       <p className="text-[9.5px] font-bold uppercase tracking-wider text-[#64748B]">
                         Industry Classification
@@ -278,14 +284,16 @@ export const BudgetSummaryPdfModal: React.FC<BudgetSummaryPdfModalProps> = ({
                         {engagement.client_info.industry || '—'}
                       </p>
                     </div>
-                    <div className="px-3 py-2">
-                      <p className="text-[9.5px] font-bold uppercase tracking-wider text-[#64748B]">
-                        Year Started Handling Audit
-                      </p>
-                      <p className="mt-0.5 font-mono text-xs text-[#1E293B] tabular-nums">
-                        {engagement.client_info.audit_start_year || '—'}
-                      </p>
-                    </div>
+                    {isAudit && (
+                      <div className="px-3 py-2">
+                        <p className="text-[9.5px] font-bold uppercase tracking-wider text-[#64748B]">
+                          Year Started Handling Audit
+                        </p>
+                        <p className="mt-0.5 font-mono text-xs text-[#1E293B] tabular-nums">
+                          {engagement.client_info.audit_start_year || '—'}
+                        </p>
+                      </div>
+                    )}
                   </div>
 
                   {/* Row 2: Fee Types to be Confirmed */}
@@ -300,7 +308,10 @@ export const BudgetSummaryPdfModal: React.FC<BudgetSummaryPdfModalProps> = ({
                             key={cat}
                             className="inline-flex items-center rounded border border-[#E2DDD5] bg-white px-2 py-0.5 text-[10.5px] font-semibold text-[#1E293B]"
                           >
-                            {getTargetFeeCategoryLabel(cat)}
+                            {getTargetFeeCategoryLabel(
+                              cat,
+                              engagement.client_info.other_fee_description
+                            )}
                           </span>
                         ))}
                       </div>
@@ -460,13 +471,11 @@ export const BudgetSummaryPdfModal: React.FC<BudgetSummaryPdfModalProps> = ({
                 </div>
               </div>
 
-              {/* 3. UNIFIED 5-FEE COMPARISON MATRIX (PARTS B, C & D SIDE-BY-SIDE) */}
+              {/* 3. UNIFIED 6-FEE COMPARISON MATRIX (PARTS B, C & D SIDE-BY-SIDE) */}
               <div className="print-avoid-break space-y-2">
                 <h3 className="print-section-heading flex items-center gap-2 text-[11px] font-extrabold uppercase tracking-wider text-[#303841]">
                   <span className="inline-block h-3.5 w-1 bg-[#76ABAE]" />
-                  {isAudit
-                    ? 'PARTS B, C & D — UNIFIED FEE COMPARISON MATRIX'
-                    : 'PARTS B & C — UNIFIED FEE COMPARISON MATRIX'}
+                  PARTS B, C &amp; D — UNIFIED FEE COMPARISON MATRIX
                 </h3>
 
                 <div className="overflow-hidden rounded border border-[#E2DDD5]">
@@ -481,17 +490,13 @@ export const BudgetSummaryPdfModal: React.FC<BudgetSummaryPdfModalProps> = ({
                       <span className="font-semibold text-[#64748B]">Quotation Issued:</span>{' '}
                       <strong className="font-bold">{quotationIssued ? 'Yes' : 'No'}</strong>
                     </span>
-                    {isAudit && (
-                      <>
-                        <span className="text-[#94A3B8]">·</span>
-                        <span>
-                          <span className="font-semibold text-[#64748B]">
-                            Accounts done by TU dept?:
-                          </span>{' '}
-                          <strong className="font-bold">{tuDoneByDept ? 'Yes' : 'No'}</strong>
-                        </span>
-                      </>
-                    )}
+                    <span className="text-[#94A3B8]">·</span>
+                    <span>
+                      <span className="font-semibold text-[#64748B]">
+                        Accounts done by TU dept?:
+                      </span>{' '}
+                      <strong className="font-bold">{tuDoneByDept ? 'Yes' : 'No'}</strong>
+                    </span>
                   </div>
 
                   <table className="w-full border-collapse text-xs text-[#1E293B]">
@@ -500,11 +505,9 @@ export const BudgetSummaryPdfModal: React.FC<BudgetSummaryPdfModalProps> = ({
                         <th className="px-3 py-2 text-left font-bold">Fee Type</th>
                         <th className="px-3 py-2 text-right font-bold">Last Year (Part B)</th>
                         <th className="px-3 py-2 text-right font-bold">Quotation (Part C)</th>
-                        {isAudit && (
-                          <th className="px-3 py-2 text-right font-bold">
-                            TU Confirmed (Part D)
-                          </th>
-                        )}
+                        <th className="px-3 py-2 text-right font-bold">
+                          TU Confirmed (Part D)
+                        </th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#E2DDD5] tabular-nums">
@@ -531,17 +534,15 @@ export const BudgetSummaryPdfModal: React.FC<BudgetSummaryPdfModalProps> = ({
                           >
                             {row.quotationDisplay}
                           </td>
-                          {isAudit && (
-                            <td
-                              className={`px-3 py-2 text-right font-mono whitespace-nowrap ${
-                                row.tuConfirmedIsEmpty
-                                  ? 'text-[#64748B]'
-                                  : 'font-semibold text-[#1E293B]'
-                              }`}
-                            >
-                              {row.tuConfirmedDisplay}
-                            </td>
-                          )}
+                          <td
+                            className={`px-3 py-2 text-right font-mono whitespace-nowrap ${
+                              row.tuConfirmedIsEmpty
+                                ? 'text-[#64748B]'
+                                : 'font-semibold text-[#1E293B]'
+                            }`}
+                          >
+                            {row.tuConfirmedDisplay}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
